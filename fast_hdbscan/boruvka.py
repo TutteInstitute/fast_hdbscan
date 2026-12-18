@@ -1,5 +1,7 @@
 """Exact single-tree Borůvka for Euclidean and mutual-reachability distances."""
 
+from collections import namedtuple
+
 import numba
 import numpy as np
 
@@ -125,6 +127,150 @@ def _refresh_bounds(components, targets, lower, upper, neighbors, distances, cor
             # bound on the cheapest outgoing edge of BOTH components.
             upper[a] = min(upper[a], lower[i])
             upper[b] = min(upper[b], lower[i])
+
+
+# Freeze the partition once. Each group stays within a single component as
+# Boruvka proceeds, even after a component grows to span several distant clouds.
+_Projections = namedtuple(
+    "_Projections", ["groups", "roots", "centers", "lengths", "maxima", "endpoints"]
+)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _use_projections(dim, count, components, lower, upper):
+    # Setup costs O(n * count * dim). Avoid it when cached edges already
+    # give most points a tight cap, as is common on a single diffuse cloud.
+    n = len(components)
+    if n < 512 or dim < 5 or dim > 30 or count > min(384, n // 8):
+        return False
+    loose = 0
+    for i in range(n):
+        if upper[components[i]] > 2.0 * lower[i]:
+            loose += 1
+            if loose * 32 >= n:
+                return True
+    return False
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _project(point, source, destination):
+    # Leave the axis unnormalized. Scale the radius by its length instead.
+    result = 0.0
+    for axis in range(len(point)):
+        result += point[axis] * (destination[axis] - source[axis])
+    return result
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _extreme_points(data, groups, centers):
+    # Each worker owns one destination at a time. This balances the work
+    # even if nearly all the points belong to a single source group.
+    count = len(centers)
+    maxima = np.full((count, count), -np.inf)
+    endpoints = np.full((count, count), -1, np.int32)
+    for v in numba.prange(count):
+        for i in range(len(data)):
+            u = groups[i]
+            if u != v:
+                p = _project(data[i], centers[u], centers[v])
+                if p > maxima[v, u]:
+                    maxima[v, u] = p
+                    endpoints[v, u] = i
+    return maxima.T, endpoints.T
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _component_projections(data, components, count):
+    """Find the extreme point of each group facing each other group."""
+    n, dim = data.shape
+    roots = np.empty(count, np.int32)
+    groups = np.empty(n, np.int32)
+    group = 0
+    for i in range(n):
+        if components[i] == i:
+            roots[group] = i
+            groups[i] = group
+            group += 1
+
+    centers = np.zeros((count, dim), np.float64)
+    sizes = np.zeros(count, np.int32)
+    for i in range(n):
+        u = groups[components[i]]
+        groups[i] = u
+        sizes[u] += 1
+        for axis in range(dim):
+            centers[u, axis] += data[i, axis]
+    # Coincident centers have zero projected gap, so never prune that pair.
+    lengths = np.ones((count, count), np.float64)
+    for u in range(count):
+        centers[u] /= sizes[u]
+        for v in range(u):
+            squared = 0.0
+            for axis in range(dim):
+                delta = centers[v, axis] - centers[u, axis]
+                squared += delta * delta
+            if squared > 0:
+                lengths[u, v] = lengths[v, u] = np.sqrt(squared)
+    maxima, endpoints = _extreme_points(data, groups, centers)
+    return _Projections(groups, roots, centers, lengths, maxima, endpoints)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _prune_by_projection(tree, components, core, lower, upper, projections):
+    """Screen point queries before entering the single-tree search."""
+    groups, roots, centers, lengths, maxima, endpoints = projections
+    count = len(roots)
+    data = tree.data
+    # The two extreme points give a real outgoing edge. Allow equality in
+    # the strict tree search: this edge is only a cap, never a cached answer.
+    for u in range(count):
+        a = components[roots[u]]
+        for v in range(u):
+            b = components[roots[v]]
+            if a != b:
+                i, j = endpoints[u, v], endpoints[v, u]
+                w = max(rdist(data[i], data[j]), core[i], core[j])
+                cap = np.nextafter(w, np.float32(np.inf))
+                upper[a] = min(upper[a], cap)
+                upper[b] = min(upper[b], cap)
+
+    # A projected gap is a lower bound on Euclidean distance and hence on
+    # mutual reachability. Expand the radius for float32 rdist rounding and
+    # underflow, and for cancellation between two float64 dot products.
+    dim = data.shape[1]
+    scale = np.max(np.abs(tree.node_bounds[:, 0, :]))
+    margin = 8 * (dim + 2) * np.finfo(np.float32).eps
+    slack = 32 * (dim + 2) * dim * np.finfo(np.float64).eps * scale
+    slack += np.sqrt(8 * (dim + 2) * np.finfo(np.float32).tiny)
+    radii = np.empty(count, np.float64)
+    candidates = np.empty((count, count), np.int32)
+    sizes = np.zeros(count, np.int32)
+    for u in range(count):
+        a = components[roots[u]]
+        radii[u] = np.sqrt(np.float64(upper[a])) * (1 + margin) + slack
+        for v in range(count):
+            # Opposite directions make -maxima[v,u] the minimum of v
+            # projected on the axis pointing from u to v.
+            if (
+                components[roots[v]] != a
+                and -maxima[v, u] - maxima[u, v] <= radii[u] * lengths[u, v]
+            ):
+                candidates[u, sizes[u]] = v
+                sizes[u] += 1
+
+    for i in range(len(data)):
+        cap = upper[components[i]]
+        if lower[i] >= cap:
+            continue
+        u = groups[i]
+        for pos in range(sizes[u]):
+            v = candidates[u, pos]
+            gap = -maxima[v, u] - _project(data[i], centers[u], centers[v])
+            if gap <= radii[u] * lengths[u, v]:
+                break
+        else:
+            # All outside groups are too far. This proof survives merges.
+            lower[i] = cap
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -339,9 +485,16 @@ def parallel_boruvka(
     lower = distances[:, 1].copy() if euclidean else core.copy()
     targets = np.full(n, -1, dtype=np.int32)
     upper = np.empty(n, dtype=np.float32)
+    projections = None
     while count < n - 1:
         update_component_vectors(tree, disjoint_set, node_components, components)
         _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
+        if projections is None and _use_projections(
+            tree.data.shape[1], n - count, components, lower, upper
+        ):
+            projections = _component_projections(tree.data, components, n - count)
+        if projections is not None:
+            _prune_by_projection(tree, components, core, lower, upper, projections)
         _search(tree, components, node_components, core, targets, lower, upper)
         before = count
         count = _merge(disjoint_set, components, targets, lower, best, edges, count)

@@ -5,7 +5,13 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import cdist
 
-from fast_hdbscan.boruvka import _query_neighbors, _refresh_bounds
+from fast_hdbscan.boruvka import (
+    _component_projections,
+    _prune_by_projection,
+    _query_neighbors,
+    _refresh_bounds,
+    _use_projections,
+)
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import (
     _blocked_self_query,
@@ -202,6 +208,64 @@ def test_insufficient_neighbors():
     assert np.isinf(cores).all()
 
 
+@pytest.mark.parametrize("offset,scale", [(0, 1), (2**16, 1), (0, 1e-19), (0, 1e14)])
+def test_projection_bounds_survive_merges(offset, scale):
+    rng = np.random.default_rng(16)
+    groups = rng.permutation(np.repeat(np.arange(8), 17))
+    roots = np.array([np.flatnonzero(groups == g)[-1] for g in range(8)], np.int32)
+    centers = rng.normal(size=(8, 15)) * 10
+    x = centers[groups] + rng.normal(size=(len(groups), 15))
+    tree = build_kdtree((offset + scale * x).astype(np.float32))
+    projections = _component_projections(tree.data, roots[groups], len(roots))
+
+    # Recover all direct float32 scores in input order, including self.
+    ds, ids = parallel_tree_query(tree, tree.data, len(x), True)
+    dense = np.empty_like(ds)
+    np.put_along_axis(dense, ids, ds, axis=1)
+    core = ds[:, 5].copy()
+    graph = np.maximum(dense, np.maximum.outer(core, core))
+    lower = core.copy()
+    for width in (1, 2, 4):
+        # Reuse the original group geometry after representatives change.
+        components = roots[groups // width * width]
+        upper = np.full(len(x), np.inf, np.float32)
+        _prune_by_projection(tree, components, core, lower, upper, projections)
+        external = components[:, None] != components[None, :]
+        best = np.where(external, graph, np.inf).min(axis=1)
+        assert np.all(lower <= best)
+        for c in np.unique(components):
+            # Strict inequality leaves a witness for the tree to discover.
+            assert best[components == c].min() < upper[c] < np.inf
+        if width == 1 and scale == 1:
+            assert np.count_nonzero(lower >= upper[components]) > len(x) // 2
+
+
+def test_projection_coincident_centers_and_tied_edges():
+    x = np.zeros((8, 10), np.float32)
+    x[:, 0] = [-1, 1, -2, 2, 0, 0, 0, 0]
+    components = np.repeat(np.arange(0, 8, 2, dtype=np.int32), 2)
+    tree = build_kdtree(x)
+    projections = _component_projections(tree.data, components, 4)
+    core = np.zeros(len(x), np.float32)
+    lower = core.copy()
+    upper = np.full(len(x), np.inf, np.float32)
+    _prune_by_projection(tree, components, core, lower, upper, projections)
+    assert np.all(lower < upper[components])
+    np.testing.assert_array_equal(lower, core)
+
+
+def test_clustered_projection_mst():
+    rng = np.random.default_rng(9)
+    x = np.repeat(rng.normal(size=(8, 10)) * 10, 64, axis=0)
+    x += rng.normal(size=x.shape)
+    components = np.repeat(np.arange(0, len(x), 64, dtype=np.int32), 64)
+    lower = np.ones(len(x), np.float32)
+    upper = np.full_like(lower, np.inf)
+    assert _use_projections(10, 8, components, lower, upper)
+    assert not _use_projections(10, 8, components, lower, lower)
+    _check_exact(x, 5)
+
+
 @pytest.mark.parametrize("k", [1, 10, 33])
 def test_query_other_points(k):
     rng = np.random.default_rng(123)
@@ -216,10 +280,15 @@ def test_query_other_points(k):
     )
 
 
-@pytest.mark.parametrize("dim,n", [(2, 17000), (20, 2053)])
-def test_parallel_determinism(dim, n):
-    # Enough points for parallel construction and multiple query blocks.
-    x = np.random.default_rng(4).integers(0, 150, size=(n, dim))
+@pytest.mark.parametrize(
+    "dim,n,clustered", [(2, 17000, False), (20, 2053, False), (15, 4099, True)]
+)
+def test_parallel_determinism(dim, n, clustered):
+    # Exercise parallel construction, blocked kNN and component projections.
+    rng = np.random.default_rng(4)
+    x = rng.integers(0, 150, size=(n, dim))
+    if clustered:
+        x += rng.integers(0, 3000, size=(12, dim))[np.arange(n) % 12]
     threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)
