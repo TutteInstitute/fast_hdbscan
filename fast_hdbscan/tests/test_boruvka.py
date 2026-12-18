@@ -7,6 +7,7 @@ from scipy.spatial.distance import cdist
 
 from fast_hdbscan.boruvka import (
     _component_projections,
+    _projection_fringe,
     _prune_by_projection,
     _query_neighbors,
     _refresh_bounds,
@@ -216,13 +217,12 @@ def test_projection_bounds_survive_merges(offset, scale):
     centers = rng.normal(size=(8, 15)) * 10
     x = centers[groups] + rng.normal(size=(len(groups), 15))
     tree = build_kdtree((offset + scale * x).astype(np.float32))
-    projections = _component_projections(tree.data, roots[groups], len(roots))
-
     # Recover all direct float32 scores in input order, including self.
     ds, ids = parallel_tree_query(tree, tree.data, len(x), True)
     dense = np.empty_like(ds)
     np.put_along_axis(dense, ids, ds, axis=1)
     core = ds[:, 5].copy()
+    projections = _component_projections(tree.data, roots[groups], len(roots), core)
     graph = np.maximum(dense, np.maximum.outer(core, core))
     lower = core.copy()
     for width in (1, 2, 4):
@@ -245,8 +245,8 @@ def test_projection_coincident_centers_and_tied_edges():
     x[:, 0] = [-1, 1, -2, 2, 0, 0, 0, 0]
     components = np.repeat(np.arange(0, 8, 2, dtype=np.int32), 2)
     tree = build_kdtree(x)
-    projections = _component_projections(tree.data, components, 4)
     core = np.zeros(len(x), np.float32)
+    projections = _component_projections(tree.data, components, 4, core)
     lower = core.copy()
     upper = np.full(len(x), np.inf, np.float32)
     _prune_by_projection(tree, components, core, lower, upper, projections)
@@ -254,10 +254,54 @@ def test_projection_coincident_centers_and_tied_edges():
     np.testing.assert_array_equal(lower, core)
 
 
-def test_clustered_projection_mst():
+@pytest.mark.parametrize("isolated", [False, True])
+def test_high_core_point_can_supply_the_cheapest_edge(isolated):
+    # The point at 12 either belongs to the left group or is a group
+    # by itself. Its edge to 20 costs 10, less than the projected gap of
+    # 20 between the two groups of low-core points.
+    x = np.zeros((21, 10), np.float32)
+    x[10:20, 0] = 20
+    x[20, 0] = 12
+    components = np.zeros(len(x), np.int32)
+    components[10:20] = 10
+    components[20] = 20 if isolated else 0
+    core = np.ones(len(x), np.float32)
+    core[20] = 100
+    tree = build_kdtree(x)
+    projections = _component_projections(x, components, 3 if isolated else 2, core)
+    np.testing.assert_array_equal(projections.fringe, [20])
+    lower = core.copy()
+    upper = np.full_like(core, np.inf)
+    _prune_by_projection(tree, components, core, lower, upper, projections)
+    assert upper[10] == np.nextafter(np.float32(100), np.float32(np.inf))
+    assert upper[components[20]] == upper[10]
+    assert lower[20] < upper[components[20]]
+    assert np.all(lower[10:20] < upper[10])
+    assert np.all(lower[:10] <= (144 if isolated else 400))
+
+
+def test_projection_fringe_respects_scale_and_size():
+    x = np.zeros((100, 10), np.float32)
+    x[50:, 0] = 100
+    core = np.ones(len(x), np.float32)
+    core[:10] = 25  # Less dense cluster, still compact on this data scale.
+    assert not len(_projection_fringe(x, core))
+    core[:10] = 2500
+    np.testing.assert_array_equal(_projection_fringe(x, core), np.arange(10))
+    np.testing.assert_array_equal(
+        _projection_fringe(x * 2 + 2**16, core * 4), np.arange(10)
+    )
+    core[:30] = 2500
+    assert not len(_projection_fringe(x, core))
+
+
+@pytest.mark.parametrize("noisy", [False, True])
+def test_clustered_projection_mst(noisy):
     rng = np.random.default_rng(9)
     x = np.repeat(rng.normal(size=(8, 10)) * 10, 64, axis=0)
     x += rng.normal(size=x.shape)
+    if noisy:
+        x[::20] = rng.uniform(-20, 20, size=x[::20].shape)
     components = np.repeat(np.arange(0, len(x), 64, dtype=np.int32), 64)
     lower = np.ones(len(x), np.float32)
     upper = np.full_like(lower, np.inf)
@@ -289,6 +333,7 @@ def test_parallel_determinism(dim, n, clustered):
     x = rng.integers(0, 150, size=(n, dim))
     if clustered:
         x += rng.integers(0, 3000, size=(12, dim))[np.arange(n) % 12]
+        x[::20] = rng.integers(0, 3000, size=x[::20].shape)
     threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)

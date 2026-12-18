@@ -132,7 +132,8 @@ def _refresh_bounds(components, targets, lower, upper, neighbors, distances, cor
 # Freeze the partition once. Each group stays within a single component as
 # Boruvka proceeds, even after a component grows to span several distant clouds.
 _Projections = namedtuple(
-    "_Projections", ["groups", "roots", "centers", "lengths", "maxima", "endpoints"]
+    "_Projections",
+    ["groups", "roots", "centers", "lengths", "maxima", "endpoints", "fringe"],
 )
 
 
@@ -171,7 +172,7 @@ def _extreme_points(data, groups, centers):
     for v in numba.prange(count):
         for i in range(len(data)):
             u = groups[i]
-            if u != v:
+            if u >= 0 and u != v:
                 p = _project(data[i], centers[u], centers[v])
                 if p > maxima[v, u]:
                     maxima[v, u] = p
@@ -179,9 +180,43 @@ def _extreme_points(data, groups, centers):
     return maxima.T, endpoints.T
 
 
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _mean_squared_radius(data):
+    # Shift the origin before accumulating moments to handle large offsets.
+    n, dim = data.shape
+    total = np.zeros(dim, np.float64)
+    squared = 0.0
+    for i in range(n):
+        for axis in range(dim):
+            x = np.float64(data[i, axis]) - data[0, axis]
+            total[axis] += x
+            squared += x * x
+    return (squared - np.dot(total, total) / n) / n
+
+
 @numba.njit(cache=NUMBA_CACHE)
-def _component_projections(data, components, count):
-    """Find the extreme point of each group facing each other group."""
+def _projection_fringe(data, core):
+    """Split off a small tail of large core distances for exact checks."""
+    # A point in a lower-density cluster can have a large core relative
+    # to the median yet still be close to its neighbors on the data scale.
+    # These thresholds only select the search strategy, in squared units.
+    largest = core.max()
+    if largest <= 4.0 * core.min():
+        return np.empty(0, np.intp)
+    # Use a larger fraction of the RMS radius in higher dimensions, where
+    # distances are more concentrated. Avoid the median on compact inputs.
+    floor = min(0.25, 0.01 * data.shape[1]) * _mean_squared_radius(data)
+    if largest <= floor:
+        return np.empty(0, np.intp)
+    fringe = np.flatnonzero(core > max(floor, 4.0 * np.median(core)))
+    if len(fringe) > len(core) // 5:
+        return np.empty(0, np.intp)
+    return fringe
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _component_projections(data, components, count, core):
+    """Find facing extreme points, keeping high-core points separate."""
     n, dim = data.shape
     roots = np.empty(count, np.int32)
     groups = np.empty(n, np.int32)
@@ -192,18 +227,25 @@ def _component_projections(data, components, count):
             groups[i] = group
             group += 1
 
+    for i in range(n):
+        groups[i] = groups[components[i]]
+    fringe = _projection_fringe(data, core)
+    groups[fringe] = -1
+
     centers = np.zeros((count, dim), np.float64)
     sizes = np.zeros(count, np.int32)
     for i in range(n):
-        u = groups[components[i]]
-        groups[i] = u
+        u = groups[i]
+        if u < 0:
+            continue
         sizes[u] += 1
         for axis in range(dim):
             centers[u, axis] += data[i, axis]
     # Coincident centers have zero projected gap, so never prune that pair.
     lengths = np.ones((count, count), np.float64)
     for u in range(count):
-        centers[u] /= sizes[u]
+        if sizes[u]:
+            centers[u] /= sizes[u]
         for v in range(u):
             squared = 0.0
             for axis in range(dim):
@@ -212,13 +254,49 @@ def _component_projections(data, components, count):
             if squared > 0:
                 lengths[u, v] = lengths[v, u] = np.sqrt(squared)
     maxima, endpoints = _extreme_points(data, groups, centers)
-    return _Projections(groups, roots, centers, lengths, maxima, endpoints)
+    return _Projections(groups, roots, centers, lengths, maxima, endpoints, fringe)
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _fringe_bounds(data, components, core, lower, upper, fringe):
+    """Bound each point's cheapest external edge to the projection fringe."""
+    # For any crossing edge (i, j), lower[j] is at least core[j] and
+    # cannot exceed the edge weight. Once it reaches the cap we can stop.
+    order = fringe[np.argsort(lower[fringe])]
+    bounds = np.empty(len(data), np.float32)
+    targets = np.full(len(data), -1, np.int32)
+    for i in numba.prange(len(data)):
+        a = components[i]
+        cap = upper[a]
+        if lower[i] < cap:
+            for j in order:
+                if lower[j] >= cap:
+                    break
+                if components[j] == a:
+                    continue
+                weight = max(rdist(data[i], data[j]), core[i], core[j])
+                if weight < cap:
+                    cap = weight
+                    targets[i] = j
+        bounds[i] = cap
+
+    # Tighten both component caps only after all parallel reads finish.
+    # A fringe hit need not be the nearest outsider. The tree must still
+    # be able to recover this edge, including exact ties.
+    for i in range(len(data)):
+        j = targets[i]
+        if j >= 0:
+            cap = np.nextafter(bounds[i], np.float32(np.inf))
+            a, b = components[i], components[j]
+            upper[a] = min(upper[a], cap)
+            upper[b] = min(upper[b], cap)
+    return bounds
 
 
 @numba.njit(cache=NUMBA_CACHE)
 def _prune_by_projection(tree, components, core, lower, upper, projections):
     """Screen point queries before entering the single-tree search."""
-    groups, roots, centers, lengths, maxima, endpoints = projections
+    groups, roots, centers, lengths, maxima, endpoints, fringe = projections
     count = len(roots)
     data = tree.data
     # The two extreme points give a real outgoing edge. Allow equality in
@@ -229,10 +307,17 @@ def _prune_by_projection(tree, components, core, lower, upper, projections):
             b = components[roots[v]]
             if a != b:
                 i, j = endpoints[u, v], endpoints[v, u]
+                if i < 0 or j < 0:
+                    # A group may consist entirely of high-core points.
+                    continue
                 w = max(rdist(data[i], data[j]), core[i], core[j])
                 cap = np.nextafter(w, np.float32(np.inf))
                 upper[a] = min(upper[a], cap)
                 upper[b] = min(upper[b], cap)
+
+    fringe_bounds = np.empty(0, np.float32)
+    if len(fringe):
+        fringe_bounds = _fringe_bounds(data, components, core, lower, upper, fringe)
 
     # A projected gap is a lower bound on Euclidean distance and hence on
     # mutual reachability. Expand the radius for float32 rdist rounding and
@@ -263,6 +348,10 @@ def _prune_by_projection(tree, components, core, lower, upper, projections):
         if lower[i] >= cap:
             continue
         u = groups[i]
+        # A fringe source is outside the projected interval. A possible
+        # fringe target also requires the ordinary exact search.
+        if u < 0 or (len(fringe) and fringe_bounds[i] < cap):
+            continue
         for pos in range(sizes[u]):
             v = candidates[u, pos]
             gap = -maxima[v, u] - _project(data[i], centers[u], centers[v])
@@ -492,7 +581,7 @@ def parallel_boruvka(
         if projections is None and _use_projections(
             tree.data.shape[1], n - count, components, lower, upper
         ):
-            projections = _component_projections(tree.data, components, n - count)
+            projections = _component_projections(tree.data, components, n - count, core)
         if projections is not None:
             _prune_by_projection(tree, components, core, lower, upper, projections)
         _search(tree, components, node_components, core, targets, lower, upper)
