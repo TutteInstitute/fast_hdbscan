@@ -64,92 +64,58 @@ def kdtree_to_numba(sklearn_kdtree):
     )
 
 
-@numba.njit(
-    cache=NUMBA_CACHE,
-    fastmath=True,
-    locals={
-        "n_features": numba.types.intp,
-        "lower_bounds": numba.types.float32[::1],
-        "upper_bounds": numba.types.float32[::1],
-        "radius": numba.types.float32,
-        "diff": numba.types.float32,
-        "data_row": numba.types.float32[::1],
-    },
-)
-def _init_node(
-    data,
-    node_bounds,
-    idx_array,
-    idx_start_array,
-    idx_end_array,
-    radius_array,
-    is_leaf_array,
-    node,
-    idx_start,
-    idx_end,
-):
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _build_node(tree, node):
+    start = tree.idx_start[node]
+    end = tree.idx_end[node]
+    lo = tree.node_bounds[0, node]
+    hi = tree.node_bounds[1, node]
+    for j in range(tree.data.shape[1]):
+        lo[j] = np.inf
+        hi[j] = -np.inf
+    for pos in range(start, end):
+        row = tree.data[tree.idx_array[pos]]
+        for j in range(tree.data.shape[1]):
+            lo[j] = min(lo[j], row[j])
+            hi[j] = max(hi[j], row[j])
 
-    n_features = data.shape[1]
-    lower_bounds = node_bounds[0, node, :]
-    upper_bounds = node_bounds[1, node, :]
-
-    # determine Node bounds
-    for j in range(n_features):
-        lower_bounds[j] = np.inf
-        upper_bounds[j] = -np.inf
-
-    for i in range(idx_start, idx_end):
-        data_row = data[idx_array[i]]
-        for j in range(n_features):
-            lower_bounds[j] = min(lower_bounds[j], data_row[j])
-            upper_bounds[j] = max(upper_bounds[j], data_row[j])
-
-    radius = 0.0
-    for j in range(n_features):
-        diff = abs(upper_bounds[j] - lower_bounds[j]) * 0.5
-        radius += diff * diff
-
-    idx_start_array[node] = idx_start
-    idx_end_array[node] = idx_end
-
-    radius_array[node] = np.sqrt(radius)
-
-
-@numba.njit(
-    "intp(float32[:,::1], intp[::1], intp, intp)",
-    cache=NUMBA_CACHE,
-    locals={
-        "n_features": numba.types.intp,
-        "result": numba.types.intp,
-        "max_spread": numba.types.float32,
-        "j": numba.types.intp,
-        "i": numba.types.intp,
-        "max_val": numba.types.float32,
-        "min_val": numba.types.float32,
-        "val": numba.types.float32,
-        "spread": numba.types.float32,
-    },
-)
-def _find_node_split_dim(data, idx_array, idx_start, idx_end):
-    n_features = data.shape[1]
-    result = 0
-    max_spread = 0
-
-    for j in range(n_features):
-        max_val = data[idx_array[idx_start], j]
-        min_val = max_val
-        for i in range(idx_start + 1, idx_end):
-            val = data[idx_array[i], j]
-            max_val = max(max_val, val)
-            min_val = min(min_val, val)
-
-        spread = max_val - min_val
-
+    # The widest axis is available from the bounds. Avoid a second scan
+    # of the points in every internal node.
+    radius = np.float32(0)
+    max_spread = np.float32(0)
+    axis = 0
+    for j in range(tree.data.shape[1]):
+        spread = hi[j] - lo[j]
         if spread > max_spread:
+            axis = j
             max_spread = spread
-            result = j
+        radius += (np.float32(0.5) * spread) ** 2
+    tree.radius[node] = np.sqrt(radius)
 
-    return result
+    left = 2 * node + 1
+    tree.is_leaf[node] = left >= len(tree.is_leaf)
+    if not tree.is_leaf[node]:
+        mid = (start + end) // 2
+        _introselect(tree.data, tree.idx_array, axis, start, end, mid)
+        tree.idx_start[left], tree.idx_end[left] = start, mid
+        tree.idx_start[left + 1], tree.idx_end[left + 1] = mid, end
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _build_serial(tree):
+    for node in range(len(tree.is_leaf)):
+        _build_node(tree, node)
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _build_parallel(tree, n_levels):
+    # Siblings partition disjoint ranges. Each level must finish before
+    # its children can read the new ranges.
+    _build_node(tree, 0)
+    for level in range(1, n_levels):
+        first = (1 << level) - 1
+        for node in numba.prange(first, 2 * first + 1):
+            _build_node(tree, node)
 
 
 @numba.njit(
@@ -407,78 +373,10 @@ def _introselect(data, idx_array, axis, left, right, nth):
     _introselect_impl(data, idx_array, axis, left, right, nth, max_depth)
 
 
-@numba.njit(
-    "void(float32[:, ::1], intp[::1], intp[::1], intp[::1], float32[::1], bool_[::1], float32[:, :, ::1], intp, intp, intp)",
-    cache=NUMBA_CACHE,
-)
-def _recursive_build_tree(
-    data,
-    idx_array,
-    idx_start_array,
-    idx_end_array,
-    radius_array,
-    is_leaf_array,
-    node_bounds,
-    idx_start,
-    idx_end,
-    node,
-):
-    n_points = idx_end - idx_start
-    n_mid = n_points // 2
-
-    _init_node(
-        data,
-        node_bounds,
-        idx_array,
-        idx_start_array,
-        idx_end_array,
-        radius_array,
-        is_leaf_array,
-        node,
-        idx_start,
-        idx_end,
-    )
-
-    if 2 * node + 1 >= is_leaf_array.shape[0]:
-        is_leaf_array[node] = True
-    elif idx_end - idx_start < 2:
-        is_leaf_array[node] = True
-    else:
-        is_leaf_array[node] = False
-        axis = _find_node_split_dim(data, idx_array, idx_start, idx_end)
-        _introselect(data, idx_array, axis, idx_start, idx_end, idx_start + n_mid)
-        _recursive_build_tree(
-            data,
-            idx_array,
-            idx_start_array,
-            idx_end_array,
-            radius_array,
-            is_leaf_array,
-            node_bounds,
-            idx_start,
-            idx_start + n_mid,
-            2 * node + 1,
-        )
-        _recursive_build_tree(
-            data,
-            idx_array,
-            idx_start_array,
-            idx_end_array,
-            radius_array,
-            is_leaf_array,
-            node_bounds,
-            idx_start + n_mid,
-            idx_end,
-            2 * node + 2,
-        )
-
-    return
-
-
 def build_kdtree(data, leaf_size=40):
     n_samples = data.shape[0]
     n_features = data.shape[1]
-    data = data.astype(np.float32)
+    data = data.astype(np.float32, order="C")
 
     if leaf_size < 1:
         raise ValueError("leaf_size must be greater than or equal to 1")
@@ -497,20 +395,8 @@ def build_kdtree(data, leaf_size=40):
     is_leaf_array = np.zeros(n_nodes, dtype=np.bool_)
     node_bounds = np.zeros((2, n_nodes, n_features), dtype=np.float32)
 
-    _recursive_build_tree(
-        data,
-        idx_array,
-        idx_start_array,
-        idx_end_array,
-        radius_array,
-        is_leaf_array,
-        node_bounds,
-        0,
-        n_samples,
-        0,
-    )
-
-    return NumbaKDTree(
+    idx_end_array[0] = n_samples
+    tree = NumbaKDTree(
         data,
         idx_array,
         idx_start_array,
@@ -519,6 +405,11 @@ def build_kdtree(data, leaf_size=40):
         is_leaf_array,
         node_bounds,
     )
+    if n_samples >= 16384 and numba.get_num_threads() > 1:
+        _build_parallel(tree, n_levels)
+    else:
+        _build_serial(tree)
+    return tree
 
 
 @numba.njit(
@@ -530,7 +421,7 @@ def build_kdtree(data, leaf_size=40):
     fastmath=True,
     locals={
         "dim": numba.types.intp,
-        "i": numba.types.uint16,
+        "i": numba.types.intp,
         "diff": numba.types.float32,
         "result": numba.types.float32,
     },
@@ -555,7 +446,7 @@ def rdist(x, y):
     fastmath=True,
     locals={
         "dim": numba.types.intp,
-        "i": numba.types.uint16,
+        "i": numba.types.intp,
         "d_lo": numba.types.float32,
         "d_hi": numba.types.float32,
         "d": numba.types.float32,
@@ -583,10 +474,10 @@ def point_to_node_lower_bound_rdist(upper, lower, pt):
     fastmath=True,
     locals={
         "size": numba.types.intp,
-        "i": numba.types.uint16,
-        "ic1": numba.types.uint16,
-        "ic2": numba.types.uint16,
-        "i_swap": numba.types.uint16,
+        "i": numba.types.intp,
+        "ic1": numba.types.intp,
+        "ic2": numba.types.intp,
+        "i_swap": numba.types.intp,
     },
     cache=NUMBA_CACHE,
 )
@@ -677,116 +568,93 @@ def deheap_sort(distances, indices):
     return distances, indices
 
 
-@numba.njit(
-    numba.void(
-        NumbaKDTreeType,
-        numba.types.intp,
-        numba.float32[::1],
-        numba.float32[::1],
-        numba.int32[::1],
-        numba.float32,
-    ),
-    fastmath=True,
-    locals={
-        "node": numba.types.intp,
-        "left": numba.types.intp,
-        "right": numba.types.intp,
-        "d": numba.types.float32,
-        "idx": numba.types.uint32,
-        "idx_start": numba.types.intp,
-        "idx_end": numba.types.intp,
-        "is_leaf": numba.types.boolean,
-        "i": numba.types.intp,
-        "dist_lower_bound_left": numba.types.float32,
-        "dist_lower_bound_right": numba.types.float32,
-    },
-    cache=NUMBA_CACHE,
-)
-def tree_query_recursion(
-    tree,
-    node,
-    point,
-    heap_p,
-    heap_i,
-    dist_lower_bound,
-):
-    # Get node information
-    idx_start = tree.idx_start[node]
-    idx_end = tree.idx_end[node]
-    is_leaf = tree.is_leaf[node]
-
-    # ------------------------------------------------------------
-    # Case 1: query point is outside node radius:
-    #         trim it from the query
-    if dist_lower_bound > heap_p[0]:
-        return
-
-    # ------------------------------------------------------------
-    # Case 2: this is a leaf node.  Update set of nearby points
-    elif is_leaf:
-        for i in range(idx_start, idx_end):
-            idx = tree.idx_array[i]
-            d = rdist(point, tree.data[idx])
-            if d < heap_p[0]:
-                simple_heap_push(heap_p, heap_i, d, idx)
-
-    # ------------------------------------------------------------
-    # Case 3: Node is not a leaf.  Recursively query subnodes
-    #         starting with the closest
-    else:
-        left = 2 * node + 1
-        right = left + 1
-        dist_lower_bound_left = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, left], tree.node_bounds[1, left], point
-        )
-        dist_lower_bound_right = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, right], tree.node_bounds[1, right], point
-        )
-
-        # recursively query subnodes
-        if dist_lower_bound_left <= dist_lower_bound_right:
-            tree_query_recursion(
-                tree, left, point, heap_p, heap_i, dist_lower_bound_left
-            )
-            tree_query_recursion(
-                tree, right, point, heap_p, heap_i, dist_lower_bound_right
-            )
-        else:
-            tree_query_recursion(
-                tree, right, point, heap_p, heap_i, dist_lower_bound_right
-            )
-            tree_query_recursion(
-                tree, left, point, heap_p, heap_i, dist_lower_bound_left
-            )
-
-    return
+# Depth-first search needs at most one pending sibling per level. The
+# balanced, heap-indexed tree is limited to int32 node counts.
+_STACK_SIZE = 32
 
 
-@numba.njit(
-    parallel=True,
-    fastmath=True,
-    cache=NUMBA_CACHE,
-    locals={
-        "i": numba.types.intp,
-        "distance_lower_bound": numba.types.float32,
-    },
-)
-def parallel_tree_query(tree, data, k=10, output_rdist=False):
-    result = (
-        np.full((data.shape[0], k), np.inf, dtype=np.float32),
-        np.full((data.shape[0], k), -1, dtype=np.int32),
+@numba.njit(inline="always", cache=NUMBA_CACHE)
+def _push_children(tree, node, point, limit, stack, bounds, size):
+    left = 2 * node + 1
+    right = left + 1
+    dl = point_to_node_lower_bound_rdist(
+        tree.node_bounds[0, left], tree.node_bounds[1, left], point
     )
+    dr = point_to_node_lower_bound_rdist(
+        tree.node_bounds[0, right], tree.node_bounds[1, right], point
+    )
+    if dl > dr:
+        left, right = right, left
+        dl, dr = dr, dl
+    # Visit the nearer child first. Recheck the farther one against the
+    # tightened limit when popping it off the stack.
+    if dr < limit:
+        stack[size], bounds[size] = right, dr
+        size += 1
+    if dl < limit:
+        stack[size], bounds[size] = left, dl
+        size += 1
+    return size
 
-    for i in numba.prange(data.shape[0]):
-        distance_lower_bound = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, 0], tree.node_bounds[1, 0], data[i]
-        )
-        heap_priorities, heap_indices = result[0][i], result[1][i]
-        tree_query_recursion(
-            tree, 0, data[i], heap_priorities, heap_indices, distance_lower_bound
-        )
 
-    if output_rdist:
-        return deheap_sort(result[0], result[1])
-    else:
-        return deheap_sort(np.sqrt(result[0]), result[1])
+@numba.njit(inline="always", cache=NUMBA_CACHE)
+def _insert_neighbor(distances, indices, d, j):
+    pos = len(distances) - 1
+    while pos > 0 and d < distances[pos - 1]:
+        distances[pos] = distances[pos - 1]
+        indices[pos] = indices[pos - 1]
+        pos -= 1
+    distances[pos] = d
+    indices[pos] = j
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_point(tree, point, distances, indices, stack, bounds):
+    # Sorted insertion keeps small neighbor lists in order. Larger k
+    # needs logarithmic updates to avoid quadratic work per query.
+    small = len(distances) <= 32
+    worst = len(distances) - 1 if small else 0
+    size = 1
+    stack[0] = 0
+    bounds[0] = 0
+    while size:
+        size -= 1
+        node = stack[size]
+        if bounds[size] >= distances[worst]:
+            continue
+        if tree.is_leaf[node]:
+            for pos in range(tree.idx_start[node], tree.idx_end[node]):
+                j = tree.idx_array[pos]
+                d = rdist(point, tree.data[j])
+                if d < distances[worst]:
+                    if small:
+                        _insert_neighbor(distances, indices, d, j)
+                    else:
+                        simple_heap_push(distances, indices, d, j)
+        else:
+            size = _push_children(
+                tree, node, point, distances[worst], stack, bounds, size
+            )
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def parallel_tree_query(tree, data, k=10, output_rdist=False):
+    distances = np.full((data.shape[0], k), np.inf, dtype=np.float32)
+    indices = np.full((data.shape[0], k), -1, dtype=np.int32)
+    # For self queries, consecutive points access nearby subtrees. The
+    # permutation only changes scheduling, never the row IDs in the result.
+    for pos in numba.prange(data.shape[0]):
+        i = (
+            tree.idx_array[pos]
+            if data.shape[0] == tree.data.shape[0]
+            else np.int64(pos)
+        )
+        stack = np.empty(_STACK_SIZE, dtype=np.int32)
+        bounds = np.empty(_STACK_SIZE, dtype=np.float32)
+        _query_point(tree, data[i], distances[i], indices[i], stack, bounds)
+
+    if not output_rdist:
+        distances = np.sqrt(distances)
+    if k > 32:
+        return deheap_sort(distances, indices)
+    return distances, indices
