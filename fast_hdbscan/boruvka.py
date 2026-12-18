@@ -236,8 +236,11 @@ def _query_width(k, dim):
     """Include self and a few extra neighbors for later Boruvka rounds."""
     # A wider search pays off at small k in low dimensions. Above these
     # ranges the added kNN work outweighed the saved component queries.
+    # In 5D, retaining more than five points is costly even for small k.
+    if dim == 5:
+        return max(5, k) + 1
     extra = 0
-    if dim <= 5:
+    if dim < 5:
         if k <= 2:
             extra = 6 if dim <= 2 else 4
         elif k <= 5:

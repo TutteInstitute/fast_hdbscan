@@ -93,7 +93,9 @@ def test_zero_weight_edges_across_leaves(k):
     _check_exact(np.zeros((65, 2)), k)
 
 
-@pytest.mark.parametrize("dim,k", [(2, 1), (2, 10), (3, 5), (4, 3), (5, 2)])
+@pytest.mark.parametrize(
+    "dim,k", [(2, 1), (2, 10), (3, 5), (4, 3), (5, 2), (5, 4), (5, 5)]
+)
 def test_extra_neighbors_leave_output_rank_unchanged(dim, k):
     # Two separated clouds need at least one edge outside the retained lists.
     rng = np.random.default_rng(71)
