@@ -572,6 +572,10 @@ def deheap_sort(distances, indices):
 # balanced, heap-indexed tree is limited to int32 node counts.
 _STACK_SIZE = 32
 
+# Self queries use sorted insertion through 64 neighbors plus the point
+# itself. Wider requests retain the general heap-based query.
+_SELF_QUERY_WIDTH = 65
+
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)
 def _descend(tree, node, point, limit, stack, bounds, size):
@@ -623,15 +627,17 @@ def _query_point(
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
-    small = len(distances) <= 32
+    small = packed is not None or len(distances) <= 32
     worst = len(distances) - 1 if small else 0
     limit = distances[worst]
+    visited = 0
     size = 0
     node = 0
     while True:
         if tree.is_leaf[node]:
             start = tree.idx_start[node]
             end = tree.idx_end[node]
+            visited += end - start
             if packed is not None:
                 dim = packed.shape[1]
                 if dim == 2:
@@ -668,7 +674,7 @@ def _query_point(
                 node = stack[size]
                 break
         else:
-            return
+            return visited
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -728,4 +734,129 @@ def parallel_tree_query(tree, data, k=10, output_rdist=False):
         distances = np.sqrt(distances)
     if k > 32:
         return deheap_sort(distances, indices)
+    return distances, indices
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _prefer_blocked_query(tree, k):
+    """Estimate whether the tree prunes enough points to justify traversal."""
+    n, dim = tree.data.shape
+    if n < 2048 or dim < 8 or dim > 30 or k > _SELF_QUERY_WIDTH:
+        return False
+
+    # Keep dot products and the norm arithmetic far from float32 overflow.
+    max_coord = np.float64(0)
+    for axis in range(dim):
+        max_coord = max(
+            max_coord,
+            abs(tree.node_bounds[0, 0, axis]),
+            abs(tree.node_bounds[1, 0, axis]),
+        )
+    if max_coord * max_coord * dim > np.finfo(np.float32).max / 8:
+        return False
+
+    # Stratify across the KD permutation for deterministic coverage of
+    # clusters. Probe work affects dispatch only, never the neighbor sets.
+    probes = 16
+    visits = 0
+    distances = np.empty(k, np.float32)
+    indices = np.empty(k, np.int32)
+    stack = np.empty(_STACK_SIZE, np.int32)
+    bounds = np.empty(_STACK_SIZE, np.float32)
+    for q in range(probes):
+        i = tree.idx_array[(2 * q + 1) * n // (2 * probes)]
+        distances[:] = np.inf
+        visits += _query_point(tree, tree.data[i], distances, indices, stack, bounds)
+        # A zero radius can be a small group of duplicates, even when the
+        # tree scans nearly every point for the rest of the data.
+        radius = distances[-1] if k <= 32 else distances[0]
+        if radius == 0:
+            continue
+        # Large common offsets make norm-based screening ineffective.
+        # Compare the sampled radius against the scale of its error bound.
+        norm = 0.0
+        for axis in range(dim):
+            x = np.float64(tree.data[i, axis])
+            norm += x * x
+        if radius <= 16 * (dim + 2) * np.finfo(np.float32).eps * norm:
+            return False
+    # Measured crossover: when k is a large fraction of n, many candidates
+    # survive screening and the tree has to do more work to lose its edge.
+    cutoff = min(0.95, 0.27 + 25.0 * k / n)
+    return visits >= cutoff * probes * n
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _screen_block(points, norms, dots, order, distances, indices, first, start):
+    """Reject only candidates whose distance lower bound exceeds the radius."""
+    half = np.float32(0.5)
+    for row in range(dots.shape[0]):
+        i = first + row
+        ds = distances[order[i]]
+        js = indices[order[i]]
+        bound = half * ds[-1] - norms[i]
+        for col in range(0, dots.shape[1], 16):
+            # Test a group with no loop-carried updates to the neighbor list.
+            # Most groups contain no possible improvement at small k.
+            if col + 16 <= dots.shape[1]:
+                possible = False
+                for offset in range(16):
+                    v = col + offset
+                    possible |= norms[start + v] - dots[row, v] <= bound
+                if not possible:
+                    continue
+            for v in range(col, min(col + 16, dots.shape[1])):
+                j = start + v
+                if norms[j] - dots[row, v] <= bound:
+                    # Dot products can lose precision through cancellation.
+                    # Compare and store only the ordinary squared distance.
+                    d = rdist(points[i], points[j])
+                    if d < ds[-1]:
+                        _insert_neighbor(ds, js, d, j)
+                        bound = half * ds[-1] - norms[i]
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _blocked_self_query(tree, k):
+    """Exact kNN when tree traversal approaches a full scan.
+
+    Each worker owns its query rows and materializes just one tile of dot
+    products at a time. Start near each point in KD order to tighten radii.
+    """
+    points = tree.data[tree.idx_array]
+    n, dim = points.shape
+    distances = np.full((n, k), np.inf, np.float32)
+    indices = np.full((n, k), -1, np.int32)
+
+    # Half the squared distance is (||x||² + ||y||²)/2 - x.y. Under
+    # float32 accumulation, dot error is bounded by gamma_dim times
+    # sum(abs(x*y)), itself at most (||x||² + ||y||²)/2. Deflate both
+    # norms to cover this, the two subtractions, and rounding in rdist.
+    # Compute norms in float64 and allow absolute slack near underflow.
+    margin = 8 * (dim + 2) * np.finfo(np.float32).eps
+    tiny = 8 * (dim + 2) * np.finfo(np.float32).tiny
+    norms = np.empty(n, np.float32)
+    for i in range(n):
+        norm = 0.0
+        for axis in range(dim):
+            x = np.float64(points[i, axis])
+            norm += x * x
+        norms[i] = (0.5 * (1.0 - margin)) * norm - tiny
+
+    rows, cols = 128, 512
+    blocks = (n + cols - 1) // cols
+    for batch in numba.prange((n + rows - 1) // rows):
+        first = np.int64(batch) * rows
+        last = min(n, first + rows)
+        for step in range(blocks):
+            start = ((first // cols + step) % blocks) * cols
+            end = min(n, start + cols)
+            dots = np.dot(points[first:last], points[start:end].T)
+            _screen_block(
+                points, norms, dots, tree.idx_array, distances, indices, first, start
+            )
+        for pos in range(first, last):
+            row = tree.idx_array[pos]
+            for col in range(k):
+                indices[row, col] = tree.idx_array[indices[row, col]]
     return distances, indices

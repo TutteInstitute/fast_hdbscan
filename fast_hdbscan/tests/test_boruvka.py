@@ -7,7 +7,12 @@ from scipy.spatial.distance import cdist
 
 from fast_hdbscan.boruvka import _query_neighbors, _refresh_bounds
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
-from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
+from fast_hdbscan.numba_kdtree import (
+    _blocked_self_query,
+    _prefer_blocked_query,
+    build_kdtree,
+    parallel_tree_query,
+)
 
 
 def _minimax_paths(weights):
@@ -116,6 +121,44 @@ def test_self_query_preserves_input_ids(dim, width):
     np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "dim,k,offset,scale",
+    [(10, 5, 0, 1), (20, 30, 0, 1e14), (15, 64, 0, 1), (10, 5, 2**16, 1)],
+)
+def test_blocked_neighbors(dim, k, offset, scale):
+    # Incomplete row, column and screening blocks. Force the blocked kernel
+    # even when the common offset would normally select the tree.
+    x = np.random.default_rng(19).normal(size=(547, dim))
+    x = (offset + scale * x).astype(np.float32)
+    x[::7] = x[0]
+    tree = build_kdtree(x, leaf_size=40)
+    ds, ids = _blocked_self_query(tree, k + 1)
+    assert np.all((ids >= 0) & (ids < len(x)))
+    assert np.all(np.diff(np.sort(ids, axis=1), axis=1) > 0)
+    reference = cdist(x, x, metric="sqeuclidean")
+    np.testing.assert_allclose(ds, np.sort(reference)[:, : k + 1], rtol=1e-5)
+    np.testing.assert_allclose(
+        ds, np.take_along_axis(reference, ids, axis=1), rtol=1e-5
+    )
+
+
+def test_self_query_selection():
+    x = np.random.default_rng(27).normal(size=(2053, 20)).astype(np.float32)
+    # One probe lands in a duplicate group with a zero fifth-neighbor radius.
+    x[::40] = x[0]
+    tree = build_kdtree(x, leaf_size=40)
+    assert _prefer_blocked_query(tree, 6)
+    # The same ambient dimension can still permit very effective pruning.
+    line = np.repeat(x[:, :1], 20, axis=1)
+    assert not _prefer_blocked_query(build_kdtree(line, leaf_size=40), 6)
+    assert not _prefer_blocked_query(build_kdtree(x + 1e6, leaf_size=40), 6)
+    assert not _prefer_blocked_query(build_kdtree(x * 1e18, leaf_size=40), 6)
+    for width in (6, 65):
+        expected, _ = parallel_tree_query(tree, tree.data, width, True)
+        actual, _ = _query_neighbors(tree, width)
+        np.testing.assert_array_equal(actual, expected)
+
+
 def test_reuse_requires_proof_against_unseen_points():
     # Point 0's nearest external neighbor (1) has a large core. Point 3
     # is farther away but gives a cheaper edge. Point 2 is already internal.
@@ -173,9 +216,10 @@ def test_query_other_points(k):
     )
 
 
-def test_parallel_determinism():
+@pytest.mark.parametrize("dim,n", [(2, 17000), (20, 2053)])
+def test_parallel_determinism(dim, n):
     # Enough points for parallel construction and multiple query blocks.
-    x = np.random.default_rng(4).integers(0, 150, size=(17000, 2))
+    x = np.random.default_rng(4).integers(0, 150, size=(n, dim))
     threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)

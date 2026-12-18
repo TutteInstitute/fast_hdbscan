@@ -11,6 +11,8 @@ The optional native comparison uses M=k, so it also produces neighbor data.
 Use --knn to time the initial neighbor pass separately on a prebuilt tree.
 Both checkouts use the same tree geometry for that comparison. It includes
 any extra neighbors retained to accelerate later Boruvka rounds.
+To override the default cases, e.g. for higher dimensions, use
+--n 5000 --dimensions 5 10 15 20 --min-samples 5 30 64 --knn.
 """
 
 import argparse
@@ -77,6 +79,12 @@ def main():
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--knn", action="store_true")
     parser.add_argument("--dimensions", type=int, nargs="+", default=[2, 3, 5])
+    parser.add_argument(
+        "--min-samples",
+        type=int,
+        nargs="+",
+        help="Run these k values on Gaussian and blob inputs in each dimension",
+    )
     refs = parser.add_mutually_exclusive_group()
     refs.add_argument("--save", type=Path)
     refs.add_argument("--check", type=Path)
@@ -84,10 +92,22 @@ def main():
 
     if not (args.source / "fast_hdbscan" / "hdbscan.py").is_file():
         parser.error("--source must point to a fast_hdbscan source tree")
-    if not any(dim in args.dimensions for _, dim, _ in CASES):
+    cases = [case for case in CASES if case[1] in args.dimensions]
+    if args.min_samples:
+        if any(dim < 1 or dim > 30 for dim in args.dimensions):
+            parser.error("exact Euclidean benchmarks require dimensions from 1 to 30")
+        cases = [
+            (kind, dim, k)
+            for dim in args.dimensions
+            for kind in ("normal", "blobs")
+            for k in args.min_samples
+        ]
+    if not cases:
         parser.error("no benchmark cases match --dimensions")
-    if any(k >= args.n for _, dim, k in CASES if dim in args.dimensions):
-        parser.error("--n must exceed min_samples for every selected case")
+    if any(k < 1 or k >= args.n for _, _, k in cases):
+        parser.error("min_samples must be positive and smaller than --n")
+    if args.native and any(dim < 2 or dim > 20 for _, dim, _ in cases):
+        parser.error("the native single-tree benchmark supports 2 to 20 dimensions")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     sys.path.insert(0, str(args.source.resolve()))
@@ -115,9 +135,7 @@ def main():
         args.save.mkdir(parents=True, exist_ok=True)
     results = []
     for seed in args.seeds:
-        for kind, dim, k in CASES:
-            if dim not in args.dimensions:
-                continue
+        for kind, dim, k in cases:
             x = dataset(kind, args.n, dim, seed)
             for threads in args.threads:
                 numba.set_num_threads(threads)
@@ -155,6 +173,10 @@ def main():
                 )
                 if args.knn:
                     row["retained_neighbors"] = width - 1
+                    blocked = getattr(boruvka, "_prefer_blocked_query", None)
+                    row["knn_algorithm"] = (
+                        "blocked" if blocked and blocked(tree, width) else "kd_tree"
+                    )
                 model = calls["fit"]()
                 weights = np.sort(model._min_spanning_tree[:, 2])
                 cores = model._core_distances

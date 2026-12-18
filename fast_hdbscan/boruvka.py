@@ -7,6 +7,9 @@ from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
     parallel_tree_query,
+    _SELF_QUERY_WIDTH,
+    _prefer_blocked_query,
+    _blocked_self_query,
     rdist,
     _descend,
     _packed_self_query,
@@ -252,9 +255,11 @@ def _query_width(k, dim):
 
 @numba.njit(cache=NUMBA_CACHE)
 def _query_neighbors(tree, k):
-    if k <= 32:
-        return _packed_self_query(tree, k)
-    return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+    if k > _SELF_QUERY_WIDTH:
+        return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+    if _prefer_blocked_query(tree, k):
+        return _blocked_self_query(tree, k)
+    return _packed_self_query(tree, k)
 
 
 @numba.njit(
