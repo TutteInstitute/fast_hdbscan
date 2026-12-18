@@ -574,7 +574,7 @@ _STACK_SIZE = 32
 
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)
-def _push_children(tree, node, point, limit, stack, bounds, size):
+def _descend(tree, node, point, limit, stack, bounds, size):
     left = 2 * node + 1
     right = left + 1
     dl = point_to_node_lower_bound_rdist(
@@ -586,15 +586,12 @@ def _push_children(tree, node, point, limit, stack, bounds, size):
     if dl > dr:
         left, right = right, left
         dl, dr = dr, dl
-    # Visit the nearer child first. Recheck the farther one against the
-    # tightened limit when popping it off the stack.
+    # Recheck the farther child against the tightened limit on pop.
     if dr < limit:
         stack[size], bounds[size] = right, dr
         size += 1
-    if dl < limit:
-        stack[size], bounds[size] = left, dl
-        size += 1
-    return size
+    # The nearer child can be visited directly without a stack round trip.
+    return (left if dl < limit else -1), size
 
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)
@@ -608,33 +605,107 @@ def _insert_neighbor(distances, indices, d, j):
     indices[pos] = j
 
 
-@numba.njit(cache=NUMBA_CACHE)
-def _query_point(tree, point, distances, indices, stack, bounds):
+@numba.njit(inline="always", fastmath=True)
+def _leaf_distances(data, point, start, end, scratch, dim):
+    # Keep this loop independent of the branchy sorted-list updates. Constant
+    # widths let LLVM unroll the inner loop and vectorize across points.
+    for pos in range(start, end):
+        d = np.float32(0)
+        for axis in range(dim):
+            delta = point[axis] - data[pos, axis]
+            d += delta * delta
+        scratch[pos - start] = d
+
+
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _query_point(
+    tree, point, distances, indices, stack, bounds, packed=None, scratch=None
+):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
     small = len(distances) <= 32
     worst = len(distances) - 1 if small else 0
-    size = 1
-    stack[0] = 0
-    bounds[0] = 0
-    while size:
-        size -= 1
-        node = stack[size]
-        if bounds[size] >= distances[worst]:
-            continue
+    limit = distances[worst]
+    size = 0
+    node = 0
+    while True:
         if tree.is_leaf[node]:
-            for pos in range(tree.idx_start[node], tree.idx_end[node]):
-                j = tree.idx_array[pos]
-                d = rdist(point, tree.data[j])
-                if d < distances[worst]:
-                    if small:
-                        _insert_neighbor(distances, indices, d, j)
-                    else:
-                        simple_heap_push(distances, indices, d, j)
+            start = tree.idx_start[node]
+            end = tree.idx_end[node]
+            if packed is not None:
+                dim = packed.shape[1]
+                if dim == 2:
+                    _leaf_distances(packed, point, start, end, scratch, 2)
+                elif dim == 3:
+                    _leaf_distances(packed, point, start, end, scratch, 3)
+                else:
+                    # Keep the same reduction order as the outgoing-edge
+                    # search for wider vectors, including near-ties in 5D.
+                    for pos in range(start, end):
+                        scratch[pos - start] = rdist(point, packed[pos])
+                for pos in range(start, end):
+                    d = scratch[pos - start]
+                    if d < limit:
+                        _insert_neighbor(distances, indices, d, pos)
+                        limit = distances[-1]
+            else:
+                for pos in range(start, end):
+                    j = tree.idx_array[pos]
+                    d = rdist(point, tree.data[j])
+                    if d < limit:
+                        if small:
+                            _insert_neighbor(distances, indices, d, j)
+                        else:
+                            simple_heap_push(distances, indices, d, j)
+                        limit = distances[worst]
         else:
-            size = _push_children(
-                tree, node, point, distances[worst], stack, bounds, size
+            node, size = _descend(tree, node, point, limit, stack, bounds, size)
+            if node >= 0:
+                continue
+        while size:
+            size -= 1
+            if bounds[size] < limit:
+                node = stack[size]
+                break
+        else:
+            return
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _packed_self_query(tree, k):
+    # Store the coordinates in leaf order for this pass only. Map the few
+    # retained IDs back to input order instead of gathering every candidate.
+    packed = tree.data[tree.idx_array]
+    n = len(packed)
+    distances = np.empty((n, k), dtype=np.float32)
+    indices = np.empty((n, k), dtype=np.int32)
+    first_leaf = len(tree.is_leaf) // 2
+    max_size = 0
+    for leaf in range(first_leaf, len(tree.is_leaf)):
+        max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
+    for leaf in numba.prange(first_leaf, len(tree.is_leaf)):
+        stack = np.empty(_STACK_SIZE, np.int32)
+        bounds = np.empty(_STACK_SIZE, np.float32)
+        scratch = np.empty(max_size, np.float32)
+        for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
+            row = tree.idx_array[pos]
+            distances[row, :] = np.inf
+            indices[row, :] = -1
+            _query_point(
+                tree,
+                packed[pos],
+                distances[row],
+                indices[row],
+                stack,
+                bounds,
+                packed,
+                scratch,
             )
+            for col in range(k):
+                idx = indices[row, col]
+                if idx >= 0:
+                    indices[row, col] = tree.idx_array[idx]
+    return distances, indices
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)

@@ -8,6 +8,9 @@ project root with a copy of the main checkout in ../main:
 
 Use --native on the second run to include quitefastmst >= 0.9.1 on one thread.
 The optional native comparison uses M=k, so it also produces neighbor data.
+Use --knn to time the initial neighbor pass separately on a prebuilt tree.
+Both checkouts use the same tree geometry for that comparison. It includes
+any extra neighbors retained to accelerate later Boruvka rounds.
 """
 
 import argparse
@@ -72,6 +75,7 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--knn", action="store_true")
     parser.add_argument("--dimensions", type=int, nargs="+", default=[2, 3, 5])
     refs = parser.add_mutually_exclusive_group()
     refs.add_argument("--save", type=Path)
@@ -88,7 +92,9 @@ def main():
         parser.error("--repeats must be positive")
     sys.path.insert(0, str(args.source.resolve()))
     from fast_hdbscan import HDBSCAN
+    from fast_hdbscan import boruvka
     from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
+    from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
 
     metadata = dict(
         source=str(args.source.resolve()),
@@ -121,6 +127,17 @@ def main():
                     "mst": lambda: compute_minimum_spanning_tree(x, min_samples=k),
                     "fit": lambda: HDBSCAN(min_samples=k, min_cluster_size=15).fit(x),
                 }
+                if args.knn:
+                    leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
+                    tree = build_kdtree(x, leaf_size=leaf_size)
+                    if hasattr(boruvka, "_query_neighbors"):
+                        width = min(args.n, boruvka._query_width(k, dim))
+                        calls["knn"] = lambda: boruvka._query_neighbors(tree, width)
+                    else:
+                        width = k + 1
+                        calls["knn"] = lambda: parallel_tree_query(
+                            tree, tree.data, k=width, output_rdist=True
+                        )
                 if args.native and threads == 1:
                     calls["native"] = lambda: quitefastmst.mst_euclid(
                         x, M=k, algorithm="single_kd_tree"
@@ -136,6 +153,8 @@ def main():
                     seed=seed,
                     times=times,
                 )
+                if args.knn:
+                    row["retained_neighbors"] = width - 1
                 model = calls["fit"]()
                 weights = np.sort(model._min_spanning_tree[:, 2])
                 cores = model._core_distances
@@ -143,12 +162,24 @@ def main():
                 assert weights.shape == (args.n - 1,) and np.isfinite(weights).all()
                 if args.save:
                     np.savez(
-                        args.save / name, weights=weights, cores=cores, labels=labels
+                        args.save / name,
+                        weights=weights,
+                        cores=cores,
+                        labels=labels,
+                        neighbors=model._neighbors,
                     )
                 if args.check:
                     with np.load(args.check / (name + ".npz")) as ref:
                         np.testing.assert_allclose(weights, ref["weights"], rtol=1e-5)
                         np.testing.assert_allclose(cores, ref["cores"], rtol=1e-5)
+                        row["weights_identical"] = np.array_equal(
+                            weights, ref["weights"]
+                        )
+                        row["cores_identical"] = np.array_equal(cores, ref["cores"])
+                        if "neighbors" in ref:
+                            row["neighbors_identical"] = np.array_equal(
+                                model._neighbors, ref["neighbors"]
+                            )
                         row["ari"] = adjusted_rand_score(ref["labels"], labels)
                         row["noise_changes"] = int(
                             np.count_nonzero((labels == -1) != (ref["labels"] == -1))

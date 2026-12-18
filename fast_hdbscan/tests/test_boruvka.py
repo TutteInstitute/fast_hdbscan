@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import cdist
 
+from fast_hdbscan.boruvka import _query_neighbors, _refresh_bounds
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
 
@@ -90,6 +91,61 @@ def test_two_points():
 @pytest.mark.parametrize("k", [1, 9, 33])
 def test_zero_weight_edges_across_leaves(k):
     _check_exact(np.zeros((65, 2)), k)
+
+
+@pytest.mark.parametrize("dim,k", [(2, 1), (2, 10), (3, 5), (4, 3), (5, 2)])
+def test_extra_neighbors_leave_output_rank_unchanged(dim, k):
+    # Two separated clouds need at least one edge outside the retained lists.
+    rng = np.random.default_rng(71)
+    x = rng.normal(size=(137, dim))
+    x[70:] += 50
+    _check_exact(x, k)
+
+
+@pytest.mark.parametrize("dim,width", [(2, 8), (3, 7), (5, 32), (10, 10)])
+def test_self_query_preserves_input_ids(dim, width):
+    x = np.random.default_rng(17).normal(size=(251, dim)).astype(np.float32)
+    tree = build_kdtree(x, leaf_size=7)
+    before = tree.data.copy()
+    expected, ids = parallel_tree_query(tree, tree.data, width, True)
+    actual, neighbors = _query_neighbors(tree, width)
+    np.testing.assert_array_equal(tree.data, before)
+    np.testing.assert_array_equal(neighbors, ids)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+
+def test_reuse_requires_proof_against_unseen_points():
+    # Point 0's nearest external neighbor (1) has a large core. Point 3
+    # is farther away but gives a cheaper edge. Point 2 is already internal.
+    x = np.array([0, 1, -2, -2.5, -3, -3.5], dtype=np.float32)
+    d = (x[:, None] - x) ** 2
+    order = np.argsort(d, axis=1).astype(np.int32)
+    distances = np.take_along_axis(d, order, axis=1)
+    core = distances[:, 2].copy()
+    components = np.array([0, 1, 0, 3, 3, 3], dtype=np.int32)
+    targets = np.full(len(x), -1, np.int32)
+    lower = core.copy()
+    upper = np.empty_like(core)
+
+    _refresh_bounds(
+        components, targets, lower, upper, order[:, :3], distances[:, :3], core
+    )
+    assert targets[0] == -1
+    assert lower[0] == 4
+    _refresh_bounds(
+        components, targets, lower, upper, order[:, :4], distances[:, :4], core
+    )
+    assert targets[0] == 3
+    assert lower[0] == 6.25
+
+    # After the edge becomes internal, the previous distance still rules
+    # out anything cheaper, even though no retained edge attains it.
+    components[3:] = 0
+    _refresh_bounds(
+        components, targets, lower, upper, order[:, :4], distances[:, :4], core
+    )
+    assert targets[0] == -1
+    assert lower[0] == 6.25
 
 
 def test_insufficient_neighbors():

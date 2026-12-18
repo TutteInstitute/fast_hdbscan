@@ -8,7 +8,8 @@ from .numba_kdtree import (
     NumbaKDTreeType,
     parallel_tree_query,
     rdist,
-    _push_children,
+    _descend,
+    _packed_self_query,
     _STACK_SIZE,
 )
 from .variables import NUMBA_CACHE
@@ -89,16 +90,32 @@ def _refresh_bounds(components, targets, lower, upper, neighbors, distances, cor
             # bound, since the set of points outside a component only shrinks.
             targets[i] = -1
             j = -1
-        if j < 0 and lower[i] == core[i] and core[i] < upper[a]:
-            # Reuse any remaining edge that attains this point's core radius.
+        if j < 0 and lower[i] < upper[a] and lower[i] <= distances[i, -1]:
+            # An unseen point is at least as far as the last stored neighbor.
+            # For mutual reachability the first external ID need not be best:
+            # a more distant point may have a much smaller core radius.
+            radius = distances[i, -1]
+            best = np.float32(np.inf)
             for col in range(1, neighbors.shape[1]):
                 idx = neighbors[i, col]
-                if idx < 0 or distances[i, col] > core[i]:
+                d = distances[i, col]
+                if idx < 0 or d >= best:
                     break
-                if components[idx] != a and core[idx] <= core[i]:
-                    j = idx
-                    targets[i] = j
-                    break
+                if components[idx] != a:
+                    weight = max(d, core[i], core[idx])
+                    if weight < best:
+                        best = weight
+                        j = idx
+                        if best == core[i]:
+                            break
+            if j >= 0 and best <= radius:
+                lower[i] = best
+                targets[i] = j
+            else:
+                # No cached candidate is certified. The radius remains a
+                # lower bound, even if all stored neighbors are internal.
+                lower[i] = radius
+                j = -1
         if j >= 0:
             b = components[j]
             # Still the exact nearest external neighbor, and a valid upper
@@ -112,27 +129,32 @@ def _nearest_external(tree, i, components, node_components, core, limit, stack, 
     point = tree.data[i]
     component = components[i]
     best = np.int32(-1)
-    size = 1
-    stack[0] = 0
-    bounds[0] = 0
-    while size:
-        size -= 1
-        node = stack[size]
-        if bounds[size] >= limit or node_components[node] == component:
-            continue
-        if tree.is_leaf[node]:
-            for pos in range(tree.idx_start[node], tree.idx_end[node]):
-                j = tree.idx_array[pos]
-                if components[j] == component or core[j] >= limit:
+    size = 0
+    node = 0
+    while True:
+        if node_components[node] != component:
+            if tree.is_leaf[node]:
+                for pos in range(tree.idx_start[node], tree.idx_end[node]):
+                    j = tree.idx_array[pos]
+                    if components[j] == component or core[j] >= limit:
+                        continue
+                    d = max(rdist(point, tree.data[j]), core[i], core[j])
+                    if d < limit:
+                        limit = d
+                        best = np.int32(j)
+                        if limit == core[i]:
+                            return best, limit
+            else:
+                node, size = _descend(tree, node, point, limit, stack, bounds, size)
+                if node >= 0:
                     continue
-                d = max(rdist(point, tree.data[j]), core[i], core[j])
-                if d < limit:
-                    limit = d
-                    best = np.int32(j)
-                    if limit == core[i]:
-                        return best, limit
+        while size:
+            size -= 1
+            if bounds[size] < limit:
+                node = stack[size]
+                break
         else:
-            size = _push_children(tree, node, point, limit, stack, bounds, size)
+            break
     return best, limit
 
 
@@ -209,6 +231,29 @@ def sample_weight_core_distance(distances, neighbors, sample_weights, min_sample
     return core_distances
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _query_width(k, dim):
+    """Include self and a few extra neighbors for later Boruvka rounds."""
+    # A wider search pays off at small k in low dimensions. Above these
+    # ranges the added kNN work outweighed the saved component queries.
+    extra = 0
+    if dim <= 5:
+        if k <= 2:
+            extra = 6 if dim <= 2 else 4
+        elif k <= 5:
+            extra = 4 if dim <= 2 else 2
+        elif k <= 10 and dim <= 2:
+            extra = 2
+    return k + 1 + extra
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_neighbors(tree, k):
+    if k <= 32:
+        return _packed_self_query(tree, k)
+    return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+
+
 @numba.njit(
     numba.types.Tuple((numba.float64[:, ::1], numba.int32[:, :], numba.float32[::1]))(
         NumbaKDTreeType,
@@ -239,9 +284,9 @@ def parallel_boruvka(
         min_weight = sample_weights[sample_weights > 0.0].min()
         k = min(n, int(np.ceil((min_samples + 1) / min_weight)) + 1)
     else:
-        k = min(n, max(min_samples, 1) + 1)
+        k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
 
-    distances, neighbors = parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+    distances, neighbors = _query_neighbors(tree, k)
     # A self-query need not return its own ID first (or at all) among
     # zero-distance ties. Reserve column zero for it before slicing it away.
     for i in range(n):
@@ -270,7 +315,8 @@ def parallel_boruvka(
     elif euclidean:
         core = np.zeros(n, dtype=np.float32)
     else:
-        core = distances[:, -1].copy()
+        # Extra neighbors accelerate the MST without changing the core rank.
+        core = distances[:, min_samples].copy()
 
     disjoint_set = ds_rank_create(n)
     initial_edges = initialize_boruvka_from_knn(
@@ -282,7 +328,7 @@ def parallel_boruvka(
     best = np.empty(n, dtype=np.int32)
     # At k=1 the returned cores are zero, but the nearest other point
     # already supplies a tighter lower bound on any future outgoing edge.
-    lower = distances[:, -1].copy() if euclidean else core.copy()
+    lower = distances[:, 1].copy() if euclidean else core.copy()
     targets = np.full(n, -1, dtype=np.int32)
     upper = np.empty(n, dtype=np.float32)
     while count < n - 1:
@@ -295,4 +341,9 @@ def parallel_boruvka(
             raise ValueError("Boruvka found no finite outgoing edge")
 
     edges[:, 2] = np.sqrt(edges[:, 2])
-    return edges, neighbors[:, 1:], np.sqrt(core)
+    output_k = k - 1 if weighted else max(min_samples, 1)
+    result = neighbors[:, 1 : output_k + 1]
+    if k > output_k + 1:
+        # Do not retain the wider working buffer in the fitted estimator.
+        result = result.copy()
+    return edges, result, np.sqrt(core)
