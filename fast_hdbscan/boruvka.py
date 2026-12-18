@@ -10,7 +10,9 @@ from .numba_kdtree import (
     NumbaKDTreeType,
     parallel_tree_query,
     _SELF_QUERY_WIDTH,
-    _prefer_blocked_query,
+    _self_query_mode,
+    _PACKED_QUERY,
+    _PRUNED_QUERY,
     _blocked_self_query,
     rdist,
     _descend,
@@ -492,8 +494,9 @@ def _query_width(k, dim):
 def _query_neighbors(tree, k):
     if k > _SELF_QUERY_WIDTH:
         return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
-    if _prefer_blocked_query(tree, k):
-        return _blocked_self_query(tree, k)
+    mode = _self_query_mode(tree, k)
+    if mode != _PACKED_QUERY:
+        return _blocked_self_query(tree, k, mode == _PRUNED_QUERY)
     return _packed_self_query(tree, k)
 
 

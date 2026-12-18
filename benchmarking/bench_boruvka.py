@@ -12,7 +12,8 @@ Use --knn to time the initial neighbor pass separately on a prebuilt tree.
 Both checkouts use the same tree geometry for that comparison. It includes
 any extra neighbors retained to accelerate later Boruvka rounds.
 To override the default cases, e.g. for higher dimensions, use
---n 5000 --dimensions 5 10 15 20 --min-samples 5 30 64 --knn.
+--n 50000 --dimensions 10 15 20 --min-samples 5 30 64 --knn
+--datasets normal blobs noisy.
 """
 
 import argparse
@@ -42,10 +43,14 @@ CASES = (
 
 
 def dataset(kind, n, dim, seed):
-    if kind == "blobs":
+    if kind in ("blobs", "noisy"):
         x, _ = make_blobs(
             n_samples=n, n_features=dim, centers=12, cluster_std=0.5, random_state=seed
         )
+        if kind == "noisy":
+            x[: n // 20] = np.random.default_rng(seed + 70).uniform(
+                -10, 10, size=(n // 20, dim)
+            )
     else:
         x = np.random.default_rng(seed).standard_normal((n, dim))
     return x.astype(np.float32)
@@ -80,6 +85,12 @@ def main():
     parser.add_argument("--knn", action="store_true")
     parser.add_argument("--dimensions", type=int, nargs="+", default=[2, 3, 5])
     parser.add_argument(
+        "--datasets",
+        nargs="+",
+        choices=["normal", "blobs", "noisy"],
+        help="Datasets for --min-samples. Noisy replaces 5%% of blob rows with uniform noise.",
+    )
+    parser.add_argument(
         "--min-samples",
         type=int,
         nargs="+",
@@ -99,9 +110,11 @@ def main():
         cases = [
             (kind, dim, k)
             for dim in args.dimensions
-            for kind in ("normal", "blobs")
+            for kind in args.datasets or ("normal", "blobs")
             for k in args.min_samples
         ]
+    elif args.datasets:
+        parser.error("--datasets requires --min-samples")
     if not cases:
         parser.error("no benchmark cases match --dimensions")
     if any(k < 1 or k >= args.n for _, _, k in cases):
@@ -173,10 +186,17 @@ def main():
                 )
                 if args.knn:
                     row["retained_neighbors"] = width - 1
-                    blocked = getattr(boruvka, "_prefer_blocked_query", None)
-                    row["knn_algorithm"] = (
-                        "blocked" if blocked and blocked(tree, width) else "kd_tree"
-                    )
+                    if hasattr(boruvka, "_self_query_mode"):
+                        mode = boruvka._self_query_mode(tree, width)
+                        row["knn_algorithm"] = {
+                            boruvka._PACKED_QUERY: "kd_tree",
+                            boruvka._PRUNED_QUERY: "pruned_blocks",
+                        }.get(mode, "symmetric_blocks")
+                    else:
+                        blocked = getattr(boruvka, "_prefer_blocked_query", None)
+                        row["knn_algorithm"] = (
+                            "blocked" if blocked and blocked(tree, width) else "kd_tree"
+                        )
                 model = calls["fit"]()
                 weights = np.sort(model._min_spanning_tree[:, 2])
                 cores = model._core_distances

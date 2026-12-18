@@ -15,8 +15,11 @@ from fast_hdbscan.boruvka import (
 )
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import (
+    _PACKED_QUERY,
+    _PRUNED_QUERY,
+    _SYMMETRIC_QUERY,
     _blocked_self_query,
-    _prefer_blocked_query,
+    _self_query_mode,
     build_kdtree,
     parallel_tree_query,
 )
@@ -132,14 +135,15 @@ def test_self_query_preserves_input_ids(dim, width):
     "dim,k,offset,scale",
     [(10, 5, 0, 1), (20, 30, 0, 1e14), (15, 64, 0, 1), (10, 5, 2**16, 1)],
 )
-def test_blocked_neighbors(dim, k, offset, scale):
+@pytest.mark.parametrize("prune", [False, True])
+def test_blocked_neighbors(dim, k, offset, scale, prune):
     # Incomplete row, column and screening blocks. Force the blocked kernel
     # even when the common offset would normally select the tree.
     x = np.random.default_rng(19).normal(size=(547, dim))
     x = (offset + scale * x).astype(np.float32)
     x[::7] = x[0]
     tree = build_kdtree(x, leaf_size=40)
-    ds, ids = _blocked_self_query(tree, k + 1)
+    ds, ids = _blocked_self_query(tree, k + 1, prune)
     assert np.all((ids >= 0) & (ids < len(x)))
     assert np.all(np.diff(np.sort(ids, axis=1), axis=1) > 0)
     reference = cdist(x, x, metric="sqeuclidean")
@@ -154,16 +158,42 @@ def test_self_query_selection():
     # One probe lands in a duplicate group with a zero fifth-neighbor radius.
     x[::40] = x[0]
     tree = build_kdtree(x, leaf_size=40)
-    assert _prefer_blocked_query(tree, 6)
+    assert _self_query_mode(tree, 6) == _SYMMETRIC_QUERY
     # The same ambient dimension can still permit very effective pruning.
     line = np.repeat(x[:, :1], 20, axis=1)
-    assert not _prefer_blocked_query(build_kdtree(line, leaf_size=40), 6)
-    assert not _prefer_blocked_query(build_kdtree(x + 1e6, leaf_size=40), 6)
-    assert not _prefer_blocked_query(build_kdtree(x * 1e18, leaf_size=40), 6)
+    for data in (line, x + 1e6, x * 1e18):
+        assert _self_query_mode(build_kdtree(data, leaf_size=40), 6) == _PACKED_QUERY
     for width in (6, 65):
         expected, _ = parallel_tree_query(tree, tree.data, width, True)
         actual, _ = _query_neighbors(tree, width)
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_pruned_subtree_batches():
+    # Several subtrees per cluster, with a few much wider query radii.
+    rng = np.random.default_rng(72)
+    x = rng.normal(size=(8195, 15))
+    x += rng.normal(size=(8, 15))[np.arange(len(x)) % 8] * 12
+    x[::29] = rng.uniform(-20, 20, size=x[::29].shape)
+    tree = build_kdtree(x.astype(np.float32))
+    assert _self_query_mode(tree, 6) == _PRUNED_QUERY
+    expected, ids = parallel_tree_query(tree, tree.data, 6, True)
+    actual, neighbors = _query_neighbors(tree, 6)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(neighbors, ids)
+
+
+def test_symmetric_reverse_only_neighbor():
+    # The isolated point needs a neighbor in the dense block. No dense
+    # point wants it back, so checking only the forward radius loses it.
+    x = np.zeros((1024, 10), np.float32)
+    x[:128, 0] = np.arange(128) / 256
+    x[128:, 0] = np.arange(128, 1024) - 126
+    tree = build_kdtree(x)
+    ds, ids = _blocked_self_query(tree, 3, False)
+    expected, _ = parallel_tree_query(tree, tree.data, 3, True)
+    np.testing.assert_array_equal(ds, expected)
+    assert 127 in ids[128]
 
 
 def test_reuse_requires_proof_against_unseen_points():
@@ -325,7 +355,7 @@ def test_query_other_points(k):
 
 
 @pytest.mark.parametrize(
-    "dim,n,clustered", [(2, 17000, False), (20, 2053, False), (15, 4099, True)]
+    "dim,n,clustered", [(2, 17000, False), (20, 2053, False), (15, 12289, True)]
 )
 def test_parallel_determinism(dim, n, clustered):
     # Exercise parallel construction, blocked kNN and component projections.
