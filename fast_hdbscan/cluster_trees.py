@@ -11,120 +11,59 @@ from numba.types import int64, ListType
 
 int64_list_type = ListType(int64)
 
-LinkageMergeData = namedtuple("LinkageMergeData", ["parent", "size", "next"])
+@numba.njit(inline="always")
+def _linkage_root(parent, point):
+    # Negative entries encode component cardinalities. Halve the path on
+    # each visit without stepping through the root's negative size.
+    while parent[point] >= 0:
+        next_point = parent[point]
+        if parent[next_point] < 0:
+            return next_point
+        parent[point] = parent[next_point]
+        point = parent[point]
+    return point
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def create_linkage_merge_data(base_size):
-    parent = np.full(2 * base_size - 1, -1, dtype=np.intp)
-    size = np.concatenate(
-        (np.ones(base_size, dtype=np.intp), np.zeros(base_size - 1, dtype=np.intp))
-    )
-    next_parent = np.array([base_size], dtype=np.intp)
+def _linkage_tree(sorted_mst, sample_weights):
+    n = len(sorted_mst) + 1
+    result = np.empty((n - 1, 4), dtype=np.float64)
+    # Keep the union-find representative independent of the hierarchy id.
+    # This lets us join by cardinality even with very unbalanced merges or
+    # heavy samples, while emitting exactly the original linkage node ids.
+    parent = np.full(n, -1, dtype=np.intp)
+    node = np.arange(n, dtype=np.intp)
+    if sample_weights is not None:
+        # Copy the weights with the same dtype promotion as linkage sizes.
+        weights = np.concatenate((sample_weights, np.empty(0, dtype=np.float32)))
 
-    return LinkageMergeData(parent, size, next_parent)
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def create_linkage_merge_data_w_sample_weights(sample_weights):
-    base_size = sample_weights.shape[0]
-    parent = np.full(2 * base_size - 1, -1, dtype=np.intp)
-    size = np.concatenate((sample_weights, np.zeros(base_size - 1, dtype=np.float32)))
-    next_parent = np.array([base_size], dtype=np.intp)
-
-    return LinkageMergeData(parent, size, next_parent)
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def linkage_merge_find(linkage_merge, node):
-    relabel = node
-    while linkage_merge.parent[node] != -1 and linkage_merge.parent[node] != node:
-        node = linkage_merge.parent[node]
-
-    linkage_merge.parent[node] = node
-
-    # label up to the root
-    while linkage_merge.parent[relabel] != node:
-        next_relabel = linkage_merge.parent[relabel]
-        linkage_merge.parent[relabel] = node
-        relabel = next_relabel
-
-    return node
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def linkage_merge_join(linkage_merge, left, right):
-    linkage_merge.size[linkage_merge.next[0]] = (
-        linkage_merge.size[left] + linkage_merge.size[right]
-    )
-    linkage_merge.parent[left] = linkage_merge.next[0]
-    linkage_merge.parent[right] = linkage_merge.next[0]
-    linkage_merge.next[0] += 1
+    for i in range(n - 1):
+        a = _linkage_root(parent, int(sorted_mst[i, 0]))
+        b = _linkage_root(parent, int(sorted_mst[i, 1]))
+        if parent[a] > parent[b]:
+            a, b = b, a
+        parent[a] += parent[b]
+        parent[b] = a
+        result[i, 0] = max(node[a], node[b])
+        result[i, 1] = min(node[a], node[b])
+        result[i, 2] = sorted_mst[i, 2]
+        if sample_weights is None:
+            result[i, 3] = -parent[a]
+        else:
+            weights[a] += weights[b]
+            result[i, 3] = weights[a]
+        node[a] = n + i
+    return result
 
 
 @numba.njit(cache=NUMBA_CACHE)
 def mst_to_linkage_tree(sorted_mst):
-    result = np.empty((sorted_mst.shape[0], sorted_mst.shape[1] + 1))
-
-    n_samples = sorted_mst.shape[0] + 1
-    linkage_merge = create_linkage_merge_data(n_samples)
-
-    for index in range(sorted_mst.shape[0]):
-
-        left = np.intp(sorted_mst[index, 0])
-        right = np.intp(sorted_mst[index, 1])
-        delta = sorted_mst[index, 2]
-
-        left_component = linkage_merge_find(linkage_merge, left)
-        right_component = linkage_merge_find(linkage_merge, right)
-
-        if left_component > right_component:
-            result[index][0] = left_component
-            result[index][1] = right_component
-        else:
-            result[index][1] = left_component
-            result[index][0] = right_component
-
-        result[index][2] = delta
-        result[index][3] = (
-            linkage_merge.size[left_component] + linkage_merge.size[right_component]
-        )
-
-        linkage_merge_join(linkage_merge, left_component, right_component)
-
-    return result
+    return _linkage_tree(sorted_mst, None)
 
 
 @numba.njit(cache=NUMBA_CACHE)
 def mst_to_linkage_tree_w_sample_weights(sorted_mst, sample_weights):
-    result = np.empty((sorted_mst.shape[0], sorted_mst.shape[1] + 1))
-
-    linkage_merge = create_linkage_merge_data_w_sample_weights(sample_weights)
-
-    for index in range(sorted_mst.shape[0]):
-
-        left = np.intp(sorted_mst[index, 0])
-        right = np.intp(sorted_mst[index, 1])
-        delta = sorted_mst[index, 2]
-
-        left_component = linkage_merge_find(linkage_merge, left)
-        right_component = linkage_merge_find(linkage_merge, right)
-
-        if left_component > right_component:
-            result[index][0] = left_component
-            result[index][1] = right_component
-        else:
-            result[index][1] = left_component
-            result[index][0] = right_component
-
-        result[index][2] = delta
-        result[index][3] = (
-            linkage_merge.size[left_component] + linkage_merge.size[right_component]
-        )
-
-        linkage_merge_join(linkage_merge, left_component, right_component)
-
-    return result
+    return _linkage_tree(sorted_mst, sample_weights)
 
 
 CondensedTree = namedtuple(
@@ -891,7 +830,12 @@ def get_cluster_labelling_at_cut(linkage_tree, cut, min_cluster_size):
 def _ordered_clusters(clusters):
     for i in range(1, len(clusters)):
         if clusters[i] < clusters[i - 1]:
-            return np.sort(clusters)
+            # Cluster ids are dense. Enumerate the selected ids in label
+            # order even when selection (e.g. epsilon merging) reordered them.
+            first = clusters.min()
+            mask = np.zeros(clusters.max() - first + 1, dtype=np.bool_)
+            mask[clusters - first] = True
+            return np.flatnonzero(mask) + first
     return clusters
 
 
