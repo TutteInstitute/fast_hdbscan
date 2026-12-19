@@ -505,32 +505,39 @@ def build_cluster_layers(
 
 @numba.njit(cache=NUMBA_CACHE)
 def _build_cluster_tree(labels: np.ndarray) -> List[Tuple[int, int, int, int]]:
-
     mapping = [(-1, -1, -1, -1) for _ in range(0)]
-    found = [set([-1]) for _ in range(len(labels))]
-    for upper_layer in range(1, labels.shape[0]):
-        upper_layer_unique_labels = np.unique(labels[upper_layer])
-        for lower_layer in range(upper_layer - 1, -1, -1):
-            upper_cluster_order = np.argsort(labels[upper_layer])
-            cluster_groups = np.split(
-                labels[lower_layer][upper_cluster_order],
-                np.cumsum(np.bincount(labels[upper_layer] + 1))[:-1],
-            )
-            # If there is no noise we are off by one, and need to drop the first cluster group
-            if len(cluster_groups) > upper_layer_unique_labels.shape[0]:
-                cluster_groups = cluster_groups[1:]
-            for i, label in enumerate(upper_layer_unique_labels):
-                if label >= 0:
-                    for child in cluster_groups[i]:
-                        if child >= 0 and child not in found[lower_layer]:
-                            mapping.append((upper_layer, label, lower_layer, child))
-                            found[lower_layer].add(child)
+    n_layers = len(labels)
+    remaining = np.empty(n_layers, dtype=np.intp)
+    for layer in range(n_layers):
+        remaining[layer] = labels[layer].max() + 1
+    found = [np.zeros(count, dtype=np.bool_) for count in remaining]
 
-    for lower_layer in range(labels.shape[0] - 1, -1, -1):
-        for child in range(labels[lower_layer].max() + 1):
-            if child >= 0 and child not in found[lower_layer]:
-                mapping.append((labels.shape[0], 0, lower_layer, child))
+    for upper in range(1, n_layers):
+        # A child attaches to the first overlapping parent in the nearest
+        # coarser layer. Reuse the exact argsort order for all lower layers
+        # so children within each parent retain their original ordering.
+        order = np.argsort(labels[upper])
+        start = 0
+        while start < len(order) and labels[upper, order[start]] < 0:
+            start += 1
+        for lower in range(upper - 1, -1, -1):
+            if remaining[lower] == 0:
+                continue
+            seen = found[lower]
+            for i in range(start, len(order)):
+                point = order[i]
+                child = labels[lower, point]
+                if child >= 0 and not seen[child]:
+                    mapping.append((upper, labels[upper, point], lower, child))
+                    seen[child] = True
+                    remaining[lower] -= 1
+                    if remaining[lower] == 0:
+                        break
 
+    for lower in range(n_layers - 1, -1, -1):
+        for child in range(len(found[lower])):
+            if not found[lower][child]:
+                mapping.append((n_layers, 0, lower, child))
     return mapping
 
 
