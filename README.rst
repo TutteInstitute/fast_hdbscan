@@ -58,32 +58,53 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
-For dense Euclidean data, you can try the experimental leaf-query MST backend
-with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesqui")``.
-In up to five dimensions the initial neighbor search usually starts in
+Use ``HDBSCAN(algorithm="auto")`` or ``PLSCAN(algorithm="auto")`` to choose
+between the two exact Borůvka searches for dense Euclidean data through
+30 dimensions. The default remains ``algorithm="boruvka"``, which uses a
+balanced KD-tree and searches for outgoing edges one point at a time.
+Automatic selection switches to the experimental leaf-query backend
+(``"boruvka_sesqui"``) at the following sample counts.
+
+* In 1D–4D, use leaf queries from 1,000 samples.
+* In 5D, use leaf queries from 2,000 samples, or 1,000 if ``min_samples=1``.
+* In 6D–30D, use leaf queries from 192 samples.
+
+These cutoffs are the same for weighted and unweighted data and do not
+depend on the worker count. Above 30 dimensions, ``"auto"`` and ``"boruvka"``
+use PyNNDescent for unweighted data and exact point queries for weighted
+data. Precomputed distances, other metrics and explicit ``knn_k`` values
+retain the default dispatch. Cannot-link constraints require ``"kruskal"``.
+
+Both Borůvka backends share the initial neighbor search. In up to five
+dimensions, queries for up to 65 neighbors including self usually start in
 each point's own KD-tree leaf. Points in that leaf share pairwise distances.
 When ties could change the neighbor order, the search starts at the root.
 In 2D and 3D, each worker uses SIMD to update short sorted neighbor lists
 in a private buffer of 16 entries, including the query point. Equal
-distances retain their visit order.
-For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
-the same variable-depth tree serves both the neighbor search and the MST.
-It splits wide boxes at their midpoint and uses the local mean near the
-leaves. Equal-distance ties can resolve differently from the balanced
-tree, which can affect membership probabilities. In 4D and 5D the neighbor
+distances retain their visit order. In 4D and 5D the neighbor
 search screens eight candidates at a time, then checks surviving
 distances exactly in leaf order. The 5D screen uses a temporary copy
 grouped by coordinate (20 extra bytes per point, shared across workers).
-Changing the number of workers preserves neighbor and edge order.
-During MST construction it batches points in leaves
+When zero-weight points fill a neighbor list before the required weight
+is reached, a separate search computes the core distance for that point.
+
+Both backends reuse component representatives across MST rounds.
+Late in the search, a component can skip a whole subtree when every point
+outside the component has a lower bound at least as large as its best
+known outgoing edge weight. Changing the number of workers preserves
+neighbor and edge order.
+
+For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
+``boruvka_sesqui`` uses a variable-depth tree for both searches.
+It splits wide boxes at their midpoint and uses the local mean near the
+leaves. Equal-distance ties can resolve differently from the balanced
+tree, which can affect membership probabilities. In up to five dimensions
+this backend batches points in leaves
 that belong to a single component and finds one outgoing edge per batch.
 Late in the search, mixed leaves can supply distance bounds for both ends
-of an edge before workers search the remaining leaves. A component can
-also skip a whole subtree when every point outside the component has a
-lower bound at least as large as its best known outgoing edge weight.
+of an edge before workers search the remaining leaves.
 In higher dimensions points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
-The default remains ``algorithm="boruvka"``.
 
 For low-dimensional data, ``algorithm="wspd"`` selects an experimental
 implementation of `MemoGFK (Wang et al., SIGMOD 2021)

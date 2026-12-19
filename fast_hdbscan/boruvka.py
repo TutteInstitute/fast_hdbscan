@@ -29,9 +29,13 @@ from .numba_kdtree import (
     _left_child,
     _parent,
     _packed_self_query,
+    _query_point,
     _STACK_SIZE,
 )
 from .variables import NUMBA_CACHE
+
+
+_LATE_COMPONENT_LIMIT = 64
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -491,7 +495,7 @@ def _search(tree, components, node_components, core, targets, lower, upper):
 def _needs_batch_bounds(count, components, upper):
     # Early rounds are mostly mixed leaves. A second pass pays off late,
     # when a whole cluster can be missing a cached outgoing edge.
-    if count > 64:
+    if count > _LATE_COMPONENT_LIMIT:
         return False
     for c in components:
         if upper[c] == np.inf:
@@ -673,8 +677,40 @@ def _merge(disjoint_set, components, targets, lower, best, edges, count):
     return count
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _retry_weighted_core(tree, i, k, sample_weights, threshold):
+    # The width bound counts positive weights. Zero-weight points can fill
+    # the entire prefix, so search again without them for this core only.
+    distances = np.full(k, np.inf, np.float32)
+    ids = np.full(k, -1, np.int32)
+    _query_point(
+        tree,
+        tree.data[i],
+        distances,
+        ids,
+        np.empty(_STACK_SIZE, np.int32),
+        np.empty(_STACK_SIZE, np.float32),
+        sample_weights=sample_weights,
+    )
+    # Wide queries return a heap. There may be fewer than k positive rows.
+    total = 0.0
+    for pos in np.argsort(distances):
+        if ids[pos] < 0:
+            break
+        total += sample_weights[ids[pos]]
+        if total >= threshold:
+            return distances[pos]
+    # As with a full-width query, clamp an unreachable rank to the last point.
+    farthest = np.float32(0)
+    for j in range(len(sample_weights)):
+        farthest = max(farthest, rdist(tree.data[i], tree.data[j]))
+    return farthest
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
-def sample_weight_core_distance(distances, neighbors, sample_weights, min_samples):
+def sample_weight_core_distance(
+    distances, neighbors, sample_weights, min_samples, tree=None
+):
     core_distances = np.zeros(distances.shape[0], dtype=np.float32)
     for i in numba.prange(distances.shape[0]):
         total_weight = 0.0
@@ -683,7 +719,16 @@ def sample_weight_core_distance(distances, neighbors, sample_weights, min_sample
             total_weight += sample_weights[neighbors[i, j]]
             j += 1
 
-        core_distances[i] = distances[i, j - 1]
+        if (
+            tree is not None
+            and total_weight < min_samples + 1
+            and j < len(sample_weights)
+        ):
+            core_distances[i] = _retry_weighted_core(
+                tree, i, j, sample_weights, min_samples + 1
+            )
+        else:
+            core_distances[i] = distances[i, j - 1]
 
     return core_distances
 
@@ -722,7 +767,7 @@ def _build_sesqui_tree(data, min_samples, sample_weights=None):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _query_neighbors(tree, k, leaf_queries=False):
+def _query_neighbors(tree, k, leaf_queries=True):
     if k > _SELF_QUERY_WIDTH:
         return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
     if leaf_queries and tree.data.shape[1] <= 5:
@@ -764,12 +809,13 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     else:
         k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
 
-    distances, neighbors = _neighbors_with_self(tree, k, leaf_queries)
+    # Both traversals can share distances within the home leaf during kNN.
+    distances, neighbors = _neighbors_with_self(tree, k, True)
 
     edges = np.empty((n - 1, 3), dtype=np.float64)
     if weighted:
         core = sample_weight_core_distance(
-            distances, neighbors, sample_weights, min_samples
+            distances, neighbors, sample_weights, min_samples, tree
         )
     elif min_samples >= n:
         # No kth other neighbor exists. All MR distances are infinite,
@@ -790,7 +836,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
         neighbors, distances, core, disjoint_set, euclidean, edges
     )
     count = len(initial_edges)
-    components = np.arange(n, dtype=np.int32) if leaf_queries else np.empty(n, np.int32)
+    components = np.arange(n, dtype=np.int32)
     node_components = np.full(tree.idx_start.size, -1, dtype=np.int32)
     best = np.empty(n, dtype=np.int32)
     # At k=1 the returned cores are zero, but the nearest other point
@@ -804,7 +850,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     minima = _node_min_cores(tree, core) if leaf_queries else np.empty(0, np.float32)
     while count < n - 1:
         update_component_vectors(
-            tree, disjoint_set, node_components, components, leaf_queries
+            tree, disjoint_set, node_components, components, reuse=True
         )
         _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
         # In 5D the projection fringe can require a quadratic number of
@@ -838,14 +884,21 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
                 lower,
                 upper,
                 seed and projections is None,
-                n - count <= 64,
+                n - count <= _LATE_COMPONENT_LIMIT,
             )
         elif leaf_queries:
             _search_leaves(
                 tree, components, node_components, core, minima, targets, lower, upper
             )
         else:
-            _search(tree, components, node_components, core, targets, lower, upper)
+            # Freeze exclusions before workers update their point bounds.
+            # Keep the true subtree membership intact for the next round.
+            excluded = node_components
+            if n - count <= _LATE_COMPONENT_LIMIT:
+                excluded = _reference_exclusions(
+                    tree, components, node_components, lower, upper
+                )
+            _search(tree, components, excluded, core, targets, lower, upper)
         before = count
         count = _merge(disjoint_set, components, targets, lower, best, edges, count)
         if before == count:

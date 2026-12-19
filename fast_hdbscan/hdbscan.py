@@ -41,14 +41,15 @@ from .plots import CondensedTree, SingleLinkageTree, MinimumSpanningTree
 from .prediction import PredictionData
 
 _REPRODUCIBLE_KNN_SEED = 0
+_MAX_AUTO_KDTREE_DIM = 30
 
 
 def _validate_mst_algorithm(algorithm, metric, knn_k):
     if algorithm not in (
-        "boruvka", "boruvka_sesqui", "boruvka_nndescent", "wspd", "kruskal"
+        "auto", "boruvka", "boruvka_sesqui", "boruvka_nndescent", "wspd", "kruskal"
     ):
         raise ValueError(
-            "algorithm must be 'boruvka', 'boruvka_sesqui', 'boruvka_nndescent', "
+            "algorithm must be 'auto', 'boruvka', 'boruvka_sesqui', 'boruvka_nndescent', "
             "'wspd' or 'kruskal'. "
             f"Got {algorithm!r}."
         )
@@ -59,6 +60,23 @@ def _validate_mst_algorithm(algorithm, metric, knn_k):
             raise ValueError(f"algorithm={algorithm!r} requires metric='euclidean'.")
         if knn_k is not None:
             raise ValueError(f"algorithm={algorithm!r} does not use knn_k.")
+
+
+def _auto_boruvka_algorithm(n_samples, n_features, min_samples, knn_k):
+    """Choose an exact Euclidean traversal independently of the worker count."""
+    # Weighted inputs above the PyNNDescent cutoff keep the point backend.
+    # Explicit graph widths also retain the default dispatch.
+    if n_features > _MAX_AUTO_KDTREE_DIM or knn_k is not None:
+        return "boruvka"
+    # Above 5D the leaf traversal shares a search with per-point radii.
+    # The larger batches used in low dimensions need more points to pay off.
+    if n_features >= 6:
+        cutoff = 192
+    elif n_features == 5 and min_samples > 1:
+        cutoff = 2000
+    else:
+        cutoff = 1000
+    return "boruvka_sesqui" if n_samples >= cutoff else "boruvka"
 
 
 # Simplified version of sklearn's check_sample_weight
@@ -508,6 +526,8 @@ def compute_minimum_spanning_tree(
         pynndescent (e.g. 'cosine', 'manhattan', 'minkowski', etc.).
     algorithm : str
         MST algorithm to use.
+        - 'auto' : choose point or leaf Borůvka for dense Euclidean data
+          through 30 dimensions. Otherwise follow 'boruvka' dispatch.
         - 'boruvka' (default) : point queries for Euclidean KD-trees,
           Borůvka on CoreGraph for precomputed graphs, and Kruskal for
           PyNNDescent-backed metrics.
@@ -614,27 +634,17 @@ def compute_minimum_spanning_tree(
             _REPRODUCIBLE_KNN_SEED if reproducible else None,
         )
 
-    if algorithm in ("boruvka_sesqui", "wspd"):
-        # Explicit exact searches must never fall through to PyNNDescent.
+    if algorithm == "auto" and metric == "euclidean":
+        data = check_array(data)
+    elif algorithm in ("boruvka_sesqui", "wspd"):
         if issparse(data):
             raise ValueError(f"algorithm={algorithm!r} requires dense Euclidean data.")
         data = check_array(data, dtype=np.float32, order="C")
-        if not isinstance(min_samples, numbers.Integral) or min_samples < 1:
-            raise ValueError("min_samples must be a positive integer.")
-        if algorithm == "wspd":
-            if sample_weights is not None:
-                raise NotImplementedError(
-                    "algorithm='wspd' does not support sample_weights."
-                )
-            from .wspd import wspd_mst
 
-            return wspd_mst(data, int(min_samples))
-        if sample_weights is not None:
-            sample_weights = _check_sample_weight(
-                sample_weights, data, dtype=np.float32
-            )
-    elif metric not in ("euclidean", "precomputed") or (
-        data.shape[1] > 30 and sample_weights is None
+    # Explicit exact searches must never fall through to PyNNDescent.
+    if algorithm not in ("boruvka_sesqui", "wspd") and (
+        metric != "euclidean"
+        or (data.shape[1] > _MAX_AUTO_KDTREE_DIM and sample_weights is None)
     ):
         if sample_weights is not None:
             raise NotImplementedError(
@@ -656,6 +666,24 @@ def compute_minimum_spanning_tree(
         )
 
     # metric == "euclidean"
+    if algorithm in ("auto", "boruvka_sesqui", "wspd"):
+        if not isinstance(min_samples, numbers.Integral) or min_samples < 1:
+            raise ValueError("min_samples must be a positive integer.")
+        if algorithm == "wspd":
+            if sample_weights is not None:
+                raise NotImplementedError(
+                    "algorithm='wspd' does not support sample_weights."
+                )
+            from .wspd import wspd_mst
+
+            return wspd_mst(data, int(min_samples))
+        if sample_weights is not None:
+            sample_weights = _check_sample_weight(
+                sample_weights, data, dtype=np.float32
+            )
+        if algorithm == "auto":
+            algorithm = _auto_boruvka_algorithm(*data.shape, min_samples, knn_k)
+
     if algorithm == "boruvka_sesqui":
         numba_tree = _build_sesqui_tree(data, min_samples, sample_weights)
     else:
@@ -833,9 +861,13 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
     metric : str
         ``'euclidean'``, ``'precomputed'``, or any pynndescent metric.
     algorithm : str
-        ``'boruvka'`` (default), ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
+        ``'boruvka'`` (default), ``'auto'``, ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
         or ``'boruvka_nndescent'``. The last option uses approximate
         PyNNDescent graph search on dense, unweighted features.
+        ``'auto'`` chooses point or leaf Borůvka on dense Euclidean data
+        through 30 dimensions. Above 30 it keeps PyNNDescent for unweighted
+        data and point Borůvka for weighted data. Setting ``knn_k`` keeps
+        ``'auto'`` on the default dispatch.
         The experimental leaf-query and WSPD backends require dense Euclidean
         data and ``knn_k=None``. WSPD requires unweighted input.
     knn_k : int or None
@@ -931,7 +963,11 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         _validate_mst_algorithm(self.algorithm, self.metric, self.knn_k)
         if self.algorithm == "boruvka_nndescent" and issparse(X):
             raise ValueError("algorithm='boruvka_nndescent' requires dense feature data.")
-        if self.algorithm in ("boruvka_sesqui", "wspd") and issparse(X):
+        if (
+            self.algorithm in ("auto", "boruvka_sesqui", "wspd")
+            and self.metric == "euclidean"
+            and issparse(X)
+        ):
             raise ValueError(
                 f"algorithm={self.algorithm!r} requires dense Euclidean data."
             )
@@ -1326,9 +1362,13 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         used, but requires ``pynndescent`` to be installed.
 
     algorithm : str, default='boruvka'
-        ``'boruvka'``, ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
+        ``'boruvka'``, ``'auto'``, ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
         or ``'boruvka_nndescent'``. The last option uses approximate
         PyNNDescent graph search on dense, unweighted features.
+        ``'auto'`` chooses point or leaf Borůvka on dense Euclidean data
+        through 30 dimensions. Above 30 it keeps PyNNDescent for unweighted
+        data and point Borůvka for weighted data. Setting ``knn_k`` keeps
+        ``'auto'`` on the default dispatch.
         The experimental leaf-query and WSPD backends require dense Euclidean
         data and ``knn_k=None``. WSPD requires unweighted input.
         ``'kruskal'`` is required when using ``cannot_link`` constraints.
