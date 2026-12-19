@@ -647,75 +647,6 @@ def mask_condensed_tree(condensed_tree, mask):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def cluster_tree_children(node, cluster_tree, child_order, sorted_parents):
-    start = np.searchsorted(sorted_parents, node, side="left")
-    end = np.searchsorted(sorted_parents, node, side="right")
-    return cluster_tree.child[child_order[start:end]]
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def unselect_below_node(
-    node, cluster_tree, selected_clusters, child_order, sorted_parents
-):
-    stack = [node]
-    while stack:
-        for child in cluster_tree_children(
-            stack.pop(), cluster_tree, child_order, sorted_parents
-        ):
-            selected_clusters[child] = False
-            stack.append(child)
-
-
-@numba.njit(fastmath=True, cache=NUMBA_CACHE)
-def eom_recursion(
-    node,
-    cluster_tree,
-    node_scores,
-    node_sizes,
-    selected_clusters,
-    max_cluster_size,
-    node_birth_distances,
-    max_birth_distance,
-    child_order,
-    sorted_parents,
-):
-    subtree_scores = {node: 0.0}
-    stack = [(node, False)]
-    while stack:
-        current, children_done = stack.pop()
-        children = cluster_tree_children(
-            current, cluster_tree, child_order, sorted_parents
-        )
-        if not children_done:
-            stack.append((current, True))
-            for child_node in children[::-1]:
-                stack.append((child_node, False))
-            continue
-
-        current_score = max(
-            node_scores[current], 0.0
-        )  # floating point errors can make score negative!
-        child_score_total = 0.0
-        for child_node in children:
-            child_score_total += subtree_scores[child_node]
-
-        if (
-            child_score_total > current_score
-            or node_sizes[current] > max_cluster_size
-            or node_birth_distances[current] > max_birth_distance
-        ):
-            subtree_scores[current] = child_score_total
-        else:
-            selected_clusters[current] = True
-            unselect_below_node(
-                current, cluster_tree, selected_clusters, child_order, sorted_parents
-            )
-            subtree_scores[current] = current_score
-
-    return subtree_scores[node]
-
-
-@numba.njit(cache=NUMBA_CACHE)
 def extract_eom_clusters(
     condensed_tree,
     cluster_tree,
@@ -723,75 +654,78 @@ def extract_eom_clusters(
     allow_single_cluster=False,
     cluster_selection_epsilon_max=np.inf,
 ):
-    node_scores = score_condensed_tree_nodes(condensed_tree)
-    if len(cluster_tree.parent) > 0:
-        node_sizes = {
-            node: size
-            for node, size in zip(
-                cluster_tree.child, cluster_tree.child_size.astype(np.float32)
-            )
-        }
-        node_sizes[cluster_tree.parent.min()] = np.float32(
-            cluster_tree.parent.min() - 1
-        )
-    else:
-        node_sizes = {-1: np.float32(0.0)}
-    selected_clusters = {node: False for node in node_scores}
+    n_edges = len(cluster_tree.child)
+    if n_edges == 0:
+        return np.empty(0, dtype=np.int64)
 
-    if len(cluster_tree.parent) == 0:
-        return np.zeros(0, dtype=np.int64)
+    root = cluster_tree.parent.min()
+    count = cluster_tree.child.max() - root + 1
+    # Preserve float32 stability accumulation in condensed row order.
+    scores = np.zeros(count, dtype=np.float32)
+    for i in range(len(condensed_tree.child)):
+        child = condensed_tree.child[i]
+        size = condensed_tree.child_size[i]
+        mass = condensed_tree.lambda_val[i] * size
+        if child >= root and size > 1:
+            scores[child - root] = -mass
+        scores[condensed_tree.parent[i] - root] += mass
 
-    cluster_tree_root = cluster_tree.parent.min()
-    # A cluster is born at distance 1 / lambda; the root, as in hdbscan, at the
-    # largest distance in the tree. lambda=0 comes from the infinite edges that
-    # join disconnected components, so it means an infinite distance.
-    node_birth_distances = {
-        node: (1.0 / lambda_val) if lambda_val > 0.0 else np.inf
-        for node, lambda_val in zip(cluster_tree.child, cluster_tree.lambda_val)
-    }
-    smallest_lambda = condensed_tree.lambda_val.min()
-    node_birth_distances[cluster_tree_root] = (
-        (1.0 / smallest_lambda) if smallest_lambda > 0.0 else np.inf
-    )
+    # Link child rows in their original order. Rows need not be grouped by
+    # parent. This also keeps the order of floating point additions stable.
+    first = np.full(count, -1, dtype=np.intp)
+    sibling = np.empty(n_edges, dtype=np.intp)
+    for i in range(n_edges - 1, -1, -1):
+        parent = cluster_tree.parent[i] - root
+        sibling[i] = first[parent]
+        first[parent] = i
 
-    # A stable sort keeps children in row order, so the sum order is fixed.
-    child_order = np.argsort(cluster_tree.parent, kind="mergesort")
-    sorted_parents = cluster_tree.parent[child_order]
+    # Each cluster is emitted before its descendants. Compare each subtree's
+    # best partition with taking the whole cluster, visiting the root last.
+    best = np.zeros(count, dtype=np.float64)
+    selected = np.zeros(count, dtype=np.bool_)
+    for i in range(n_edges - 1, -2, -1):
+        if i < 0:
+            if not allow_single_cluster:
+                break
+            node = 0
+            size = np.float32(root - 1)
+            lam = condensed_tree.lambda_val.min()
+        else:
+            node = cluster_tree.child[i] - root
+            size = cluster_tree.child_size[i]
+            lam = cluster_tree.lambda_val[i]
+        # Infinite bridge distances have zero lambda.
+        distance = 1.0 / lam if lam > 0.0 else np.inf
+        score = max(scores[node], 0.0)
+        subtotal = 0.0
+        edge = first[node]
+        while edge >= 0:
+            subtotal += best[cluster_tree.child[edge] - root]
+            edge = sibling[edge]
+        if (
+            subtotal > score
+            or size > max_cluster_size
+            or distance > cluster_selection_epsilon_max
+        ):
+            best[node] = subtotal
+        else:
+            selected[node] = True
+            best[node] = score
 
-    if allow_single_cluster:
-        eom_recursion(
-            cluster_tree_root,
-            cluster_tree,
-            node_scores,
-            node_sizes,
-            selected_clusters,
-            max_cluster_size,
-            node_birth_distances,
-            cluster_selection_epsilon_max,
-            child_order,
-            sorted_parents,
-        )
-    elif len(node_scores) > 1:
-        root_children = cluster_tree_children(
-            cluster_tree_root, cluster_tree, child_order, sorted_parents
-        )
-        for child_node in root_children:
-            eom_recursion(
-                child_node,
-                cluster_tree,
-                node_scores,
-                node_sizes,
-                selected_clusters,
-                max_cluster_size,
-                node_birth_distances,
-                cluster_selection_epsilon_max,
-                child_order,
-                sorted_parents,
-            )
-
-    return np.asarray(
-        [node for node, selected in selected_clusters.items() if selected]
-    )
+    # Propagate ancestor selections once instead of clearing entire subtrees
+    # each time an ancestor wins. The output retains insertion order.
+    if selected[0]:
+        return np.array([root], dtype=np.int64)
+    result = np.empty(n_edges, dtype=np.int64)
+    n_selected = 0
+    for i in range(n_edges):
+        child = cluster_tree.child[i] - root
+        if selected[cluster_tree.parent[i] - root]:
+            selected[child] = True
+        elif selected[child]:
+            result[n_selected] = child + root
+            n_selected += 1
+    return result[:n_selected].copy()
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -834,12 +768,15 @@ def simplify_hierarchy(condensed_tree, persistence_threshold):
         parent_map[node_indices] = parent
 
     # propagate and relabel for consecutive numbering
-    n_skipped = np.zeros(parent_map.shape[0], dtype=np.bool_)
+    n_skipped = np.empty(parent_map.shape[0], dtype=np.bool_)
+    skipped = 0
     for i, parent in enumerate(parent_map):
-        parent_map[i] = parent_map[parent - n_points]
-    for i, parent in enumerate(parent_map):
-        n_skipped[i] = parent != (i + n_points)
-        parent_map[i] = parent - n_skipped[: parent - n_points].sum()
+        n_skipped[i] = parent != i + n_points
+        if n_skipped[i]:
+            parent_map[i] = parent_map[parent - n_points]
+            skipped += 1
+        else:
+            parent_map[i] = parent - skipped
 
     # apply changes
     keep_mask = np.ones(condensed_tree.parent.shape[0], dtype=np.bool_)
@@ -862,53 +799,29 @@ def simplify_hierarchy(condensed_tree, persistence_threshold):
 def cluster_epsilon_search(
     clusters, cluster_tree, min_epsilon=0.0, allow_single_cluster=False
 ):
-    selected = list()
-    # only way to create a typed empty set
-    processed = {np.int64(0)}
-    processed.clear()
-
-    # cluster_tree is sorted with increasing children
-    # prepare to use binary search on parent in segment_in_branches
-    parent_order = np.argsort(cluster_tree.parent)
-    parents = cluster_tree.parent[parent_order]
-    children = cluster_tree.child[parent_order]
-
     root = cluster_tree.parent.min()
+    count = cluster_tree.child.max() - root + 1
+    # A child born below epsilon belongs to its parent's resolved segment.
+    # Keep the children of the root separate unless the root is allowed.
+    segment = np.arange(root, root + count, dtype=np.int64)
+    for i in range(len(cluster_tree.child)):
+        parent = cluster_tree.parent[i]
+        child = cluster_tree.child[i]
+        lam = cluster_tree.lambda_val[i]
+        if lam > 0.0 and 1.0 / lam < min_epsilon:
+            if parent != root or allow_single_cluster:
+                segment[child - root] = segment[parent - root]
+
+    seen = np.zeros(count, dtype=np.bool_)
+    selected = np.empty(len(clusters), dtype=np.int64)
+    n_selected = 0
     for cluster in clusters:
-        idx = np.searchsorted(cluster_tree.child, cluster)
-        # lambda=0 arises from distance=inf bridge edges joining disconnected
-        # MSF components (1/inf=0). Inverting back would divide by zero, so
-        # treat as death_eps=inf: born at infinite distance, no finite epsilon
-        # should merge this cluster upward.
-        lam = cluster_tree.lambda_val[idx]
-        death_eps = (1.0 / lam) if lam > 0.0 else np.inf
-        if death_eps < min_epsilon:
-            if cluster not in processed:
-                parent = traverse_upwards(
-                    cluster_tree, min_epsilon, root, cluster, allow_single_cluster
-                )
-                selected.append(parent)
-                processed |= segments_in_branch(parents, children, parent)
-        else:
-            selected.append(cluster)
-    return np.asarray(selected)
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def traverse_upwards(cluster_tree, min_epsilon, root, segment, allow_single_cluster):
-    parent = cluster_tree.parent[cluster_tree.child == segment][0]
-    if parent == root:
-        return root if allow_single_cluster else segment
-    # Same lambda=0 guard as cluster_epsilon_search: bridge edges have
-    # lambda=0 (distance=inf), so 1/lambda would divide by zero.
-    parent_lam = cluster_tree.lambda_val[cluster_tree.child == parent][0]
-    parent_death_eps = (1.0 / parent_lam) if parent_lam > 0.0 else np.inf
-    if parent_death_eps >= min_epsilon:
-        return parent
-    else:
-        return traverse_upwards(
-            cluster_tree, min_epsilon, root, parent, allow_single_cluster
-        )
+        resolved = segment[cluster - root]
+        if not seen[resolved - root]:
+            selected[n_selected] = resolved
+            n_selected += 1
+            seen[resolved - root] = True
+    return selected[:n_selected]
 
 
 @numba.njit(cache=NUMBA_CACHE)
