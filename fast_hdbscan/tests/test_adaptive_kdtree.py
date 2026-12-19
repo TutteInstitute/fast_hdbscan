@@ -5,7 +5,12 @@ import pytest
 
 from fast_hdbscan.adaptive_kdtree import _build_adaptive_kdtree, _build_levels
 from fast_hdbscan.boruvka import _build_sesqui_tree, _query_neighbors
-from fast_hdbscan.numba_kdtree import _STACK_SIZE, _packed_self_query
+from fast_hdbscan.numba_kdtree import (
+    _STACK_SIZE,
+    _packed_self_query,
+    _screen_leaf,
+    rdist,
+)
 
 
 @pytest.mark.parametrize("dim", [4, 5])
@@ -82,6 +87,30 @@ def test_adaptive_leaf_queries_match_root_on_ties(dim, width):
             _query_neighbors(tree, width, True), _packed_self_query(tree, width)
         ):
             np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("width", [6, 8, 64])
+def test_4d_screen_matches_stable_scan(width):
+    # Offset the leaf and end it at the last row, including partial groups
+    # and the high bit of a full mask. Every eighth row ties for best.
+    start = 3
+    rng = np.random.default_rng(787)
+    x = rng.normal(size=(start + 65, 4)).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1)[:, None]
+    x[start + 7 :: 8] = 0
+    point = np.zeros(4, np.float32)
+    for size in range(1, 66):
+        end = start + size
+        for radius in (np.float32(1), np.float32(np.inf)):
+            ds = np.full(width, radius, np.float32)
+            ids = np.full(width, -1, np.int32)
+            limit = _screen_leaf(x[:end], point, start, end, ds, ids, radius, 4)
+            candidates = [(rdist(point, x[i]), i) for i in range(start, end)]
+            expected = sorted(pair for pair in candidates if pair[0] < radius)[:width]
+            expected.extend([(radius, -1)] * (width - len(expected)))
+            np.testing.assert_array_equal(ids, [i for _, i in expected])
+            np.testing.assert_array_equal(ds, [d for d, _ in expected])
+            assert limit == ds[-1]
 
 
 @pytest.mark.parametrize("dim,limit", [(4, 9), (5, 15)])

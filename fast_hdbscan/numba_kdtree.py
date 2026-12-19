@@ -1,7 +1,11 @@
+import sys
+from collections import namedtuple
+
 import numba
 import numpy as np
+from llvmlite import ir
+from numba.extending import intrinsic
 
-from collections import namedtuple
 from .variables import NUMBA_CACHE
 
 NumbaKDTree = namedtuple(
@@ -752,6 +756,62 @@ def _leaf_distances(data, point, start, end, scratch, dim):
         scratch[pos - start] = d
 
 
+@intrinsic
+def _mask_eight_4d(typingctx, packed, point, start, bound):
+    """Screen eight contiguous float32 rows. The first row is bit zero."""
+    if (
+        packed.dtype != numba.float32
+        or point.dtype != numba.float32
+        or packed.layout != "C"
+        or point.layout != "C"
+        or bound != numba.float32
+    ):
+        return None
+
+    def codegen(context, builder, sig, args):
+        rows = context.make_array(sig.args[0])(context, builder, args[0])
+        query = context.make_array(sig.args[1])(context, builder, args[1])
+        f32, i32 = ir.FloatType(), ir.IntType(32)
+        vector = ir.VectorType(f32, 8)
+        lanes = ir.VectorType(i32, 8)
+
+        def broadcast(value):
+            undef = ir.Constant(vector, ir.Undefined)
+            first = builder.insert_element(undef, value, i32(0))
+            return builder.shuffle_vector(first, undef, ir.Constant(lanes, [0] * 8))
+
+        # Deinterleave in registers. LLVM chooses the native vector width.
+        offset = builder.mul(args[2], args[2].type(4))
+        ptr = builder.gep(rows.data, [offset])
+        block = ir.VectorType(f32, 32)
+        data = builder.load(builder.bitcast(ptr, block.as_pointer()), align=4)
+        total = ir.Constant(vector, None)
+        for axis in range(4):
+            order = ir.Constant(lanes, list(range(axis, 32, 4)))
+            coords = builder.shuffle_vector(data, data, order)
+            x = builder.load(builder.gep(query.data, [i32(axis)]))
+            diff = builder.fsub(broadcast(x), coords)
+            term = builder.fmul(diff, diff, flags=("contract",))
+            total = builder.fadd(total, term, flags=("contract",))
+        hits = builder.fcmp_ordered("<=", total, broadcast(args[3]))
+        if sys.byteorder == "big":
+            reverse = ir.Constant(lanes, list(range(7, -1, -1)))
+            hits = builder.shuffle_vector(hits, hits, reverse)
+        return builder.zext(builder.bitcast(hits, ir.IntType(8)), ir.IntType(64))
+
+    return numba.types.uint64(packed, point, start, bound), codegen
+
+
+@intrinsic
+def _first_set_bit(typingctx, bits):
+    """Index of the lowest set bit in a nonzero uint64."""
+
+    def codegen(context, builder, sig, args):
+        return builder.cttz(args[0], ir.IntType(1)(1))
+
+    return numba.types.int64(bits), codegen
+
+
 @numba.njit(inline="always")
 def _screen_leaf(packed, point, start, end, distances, indices, limit, dim):
     # Constant-width arithmetic can be reassociated. Use it only to reject
@@ -760,6 +820,26 @@ def _screen_leaf(packed, point, start, end, distances, indices, limit, dim):
     scale = np.float32(1 + 32 * np.finfo(np.float32).eps)
     floor = np.float32(32 * np.finfo(np.float32).tiny)
     bound = limit * scale + floor
+    if not numba.config.DISABLE_JIT and dim == 4 and 8 <= end - start <= 64:
+        # A single mask covers this leaf. Overlap the last group with the
+        # previous one to stay inside the leaf, combining duplicate bits.
+        bits = np.uint64(0)
+        pos = start
+        while pos < end - 8:
+            bits |= _mask_eight_4d(packed, point, pos, bound) << np.uint64(pos - start)
+            pos += 8
+        tail = _mask_eight_4d(packed, point, end - 8, bound)
+        bits |= tail << np.uint64(end - 8 - start)
+        # The radius can only shrink. Recheck survivors in packed order so
+        # equal distances have the same priority as in the scalar search.
+        while bits:
+            pos = start + _first_set_bit(bits)
+            bits &= bits - np.uint64(1)
+            d = rdist(point, packed[pos])
+            if d < limit:
+                _insert_neighbor(distances, indices, d, pos)
+                limit = distances[-1]
+        return limit
     for pos in range(start, end):
         estimate = np.float32(0)
         for axis in range(dim):
