@@ -942,6 +942,7 @@ def _query_point(
     scratch=None,
     home=None,
     columns=None,
+    sample_weights=None,
 ):
     return _query_point_impl(
         tree,
@@ -955,6 +956,7 @@ def _query_point(
         home,
         columns,
         None,
+        sample_weights,
     )
 
 
@@ -971,6 +973,7 @@ def _query_point_impl(
     home,
     columns,
     width,
+    sample_weights=None,
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
@@ -1043,6 +1046,8 @@ def _query_point_impl(
             else:
                 for pos in range(start, end):
                     j = tree.idx_array[pos]
+                    if sample_weights is not None and sample_weights[j] == 0:
+                        continue
                     d = rdist(point, tree.data[j])
                     if d < limit:
                         if small:

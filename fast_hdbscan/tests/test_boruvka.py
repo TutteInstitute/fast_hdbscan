@@ -91,6 +91,18 @@ def test_exact_mutual_reachability(kind, k, algorithm):
     _check_exact(x, k, algorithm=algorithm)
 
 
+@pytest.mark.parametrize("dim,n", [(3, 157), (6, 193)])
+@pytest.mark.parametrize("k", [1, 5, 15])
+def test_auto_exact_mutual_reachability(dim, n, k):
+    # Small complete graphs exercise both sides of automatic dispatch.
+    rng = np.random.default_rng(41)
+    x = rng.integers(0, 12, size=(n, dim))
+    x[::13] = x[0]
+    weights = rng.choice([0, 0.5, 1, 2], size=n).astype(np.float32)
+    _check_exact(x, k, algorithm="auto")
+    _check_exact(x, k, weights, algorithm="auto")
+
+
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("k", [1, 7, 30])
 def test_weighted_core_and_edges(k, algorithm):
@@ -99,6 +111,56 @@ def test_weighted_core_and_edges(k, algorithm):
     x[::3] = x[0]
     weights = rng.choice([0.5, 1, 2, 13], size=len(x)).astype(np.float32)
     _check_exact(x, k, weights, algorithm)
+
+
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
+@pytest.mark.parametrize("dim,k", [(2, 5), (4, 5), (5, 15), (3, 30), (4, 32)])
+def test_zero_weight_neighbors_do_not_truncate_core(dim, k, algorithm):
+    # The first cloud has more zero-weight points than fit in a row. Only
+    # the second cloud contributes to the core, but both must remain in kNN.
+    rng = np.random.default_rng(13)
+    x = rng.integers(0, 8, size=(157, dim))
+    x[80:] += 100
+    weights = np.zeros(len(x), dtype=np.float32)
+    weights[80:] = rng.choice([0.5, 1, 2], size=len(x) - 80)
+    _check_exact(x, k, weights, algorithm)
+
+
+def test_insufficient_weight_uses_full_query_radius():
+    # With fewer positive points than requested, even the second search
+    # falls short. Match the farthest-point convention of a full query.
+    x = np.arange(23, dtype=np.float32)[:, None]
+    weights = np.zeros(len(x), dtype=np.float32)
+    weights[11] = 1
+    _, neighbors, cores = compute_minimum_spanning_tree(
+        x, min_samples=5, sample_weights=weights
+    )
+    assert neighbors.shape == (len(x), 6)
+    np.testing.assert_array_equal(cores, np.maximum(x[:, 0], 22 - x[:, 0]))
+
+
+@pytest.mark.parametrize("dim", [2, 4, 5])
+def test_weighted_point_parallel_determinism(dim):
+    rng = np.random.default_rng(28)
+    x = rng.integers(0, 32, size=(8201, dim))
+    x += rng.integers(0, 500, size=(12, dim))[np.arange(len(x)) % 12]
+    x[::23] = rng.integers(0, 500, size=x[::23].shape)
+    weights = rng.choice([0, 0.5, 1, 2], size=len(x)).astype(np.float32)
+    threads = numba.get_num_threads()
+    try:
+        numba.set_num_threads(1)
+        reference = compute_minimum_spanning_tree(
+            x, min_samples=5, sample_weights=weights, reproducible=True
+        )
+        for workers in (2, 4):
+            numba.set_num_threads(min(workers, numba.config.NUMBA_NUM_THREADS))
+            result = compute_minimum_spanning_tree(
+                x, min_samples=5, sample_weights=weights
+            )
+            for actual, expected in zip(result, reference):
+                np.testing.assert_array_equal(actual, expected)
+    finally:
+        numba.set_num_threads(threads)
 
 
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])

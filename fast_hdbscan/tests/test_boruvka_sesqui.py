@@ -32,7 +32,7 @@ def test_leaf_self_query_matches_root_order(dim, leaf_size, width):
     rng = np.random.default_rng(83)
     for points in (rng.normal(size=(1025, dim)), rng.integers(0, 5, (513, dim))):
         tree = build_kdtree(points.astype(np.float32), leaf_size=leaf_size)
-        expected = _query_neighbors(tree, width)
+        expected = _query_neighbors(tree, width, False)
         actual = _query_neighbors(tree, width, True)
         for result, reference in zip(actual, expected):
             np.testing.assert_array_equal(result, reference)
@@ -90,7 +90,7 @@ def test_leaf_screen_preserves_near_ties(scale, dim, width):
     x[0] = 0
     x[1::5] *= 1 + np.finfo(np.float32).eps
     tree = build_kdtree((scale * x).astype(np.float32), leaf_size=20)
-    expected = _query_neighbors(tree, width)
+    expected = _query_neighbors(tree, width, False)
     actual = _query_neighbors(tree, width, True)
     for result, reference in zip(actual, expected):
         np.testing.assert_array_equal(result, reference)
@@ -99,7 +99,7 @@ def test_leaf_screen_preserves_near_ties(scale, dim, width):
 def test_oversized_leaf_uses_packed_query():
     x = np.random.default_rng(11).normal(size=(521, 5)).astype(np.float32)
     tree = build_kdtree(x, leaf_size=80)
-    expected = _query_neighbors(tree, 6)
+    expected = _query_neighbors(tree, 6, False)
     actual = _query_neighbors(tree, 6, True)
     for result, reference in zip(actual, expected):
         np.testing.assert_array_equal(result, reference)
