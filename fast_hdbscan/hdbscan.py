@@ -18,7 +18,7 @@ from warnings import warn
 from typing import Optional
 
 from .numba_kdtree import kdtree_to_numba, build_kdtree
-from .boruvka import parallel_boruvka, parallel_boruvka_sesqui
+from .boruvka import _build_sesqui_tree, parallel_boruvka, parallel_boruvka_sesqui
 from .cluster_trees import (
     mst_to_linkage_tree,
     mst_to_linkage_tree_w_sample_weights,
@@ -611,10 +611,13 @@ def compute_minimum_spanning_tree(
         )
 
     # metric == "euclidean"
-    leaf_size = 40
-    if algorithm != "kruskal" and data.shape[1] <= 5:
-        leaf_size = 10 if data.shape[1] <= 3 else 20
-    numba_tree = build_kdtree(data, leaf_size=leaf_size)
+    if algorithm == "boruvka_sesqui":
+        numba_tree = _build_sesqui_tree(data, min_samples, sample_weights)
+    else:
+        leaf_size = 40
+        if algorithm != "kruskal" and data.shape[1] <= 5:
+            leaf_size = 10 if data.shape[1] <= 3 else 20
+        numba_tree = build_kdtree(data, leaf_size=leaf_size)
 
     if algorithm == "kruskal":
         from .kruskal import kruskal_mst_from_feature_matrix

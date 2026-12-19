@@ -7,9 +7,12 @@ from numba.extending import intrinsic
 
 from .numba_kdtree import (
     _STACK_SIZE,
+    _leaf_at,
     _leaf_distances,
+    _left_child,
     _packed_row,
     _packed_self_query,
+    _parent,
     point_to_node_lower_bound_rdist,
     rdist,
 )
@@ -27,7 +30,7 @@ def _node_min_cores(tree, core):
                 value = min(value, core[tree.idx_array[pos]])
             minima[node] = value
         else:
-            left = 2 * node + 1
+            left = _left_child(tree, node)
             minima[node] = min(minima[left], minima[left + 1])
     return minima
 
@@ -43,7 +46,7 @@ def _reference_exclusions(tree, components, node_components, lower, upper):
         if node_components[node] >= 0:
             continue
         if not tree.is_leaf[node]:
-            left = 2 * node + 1
+            left = _left_child(tree, node)
             if excluded[left] == excluded[left + 1]:
                 excluded[node] = excluded[left]
             continue
@@ -112,7 +115,7 @@ def _query_start(tree, leaf):
     while node:
         if node % 2 == 0 and _box_gap(tree.node_bounds, leaf, node - 1) == 0:
             return 0
-        node = (node - 1) // 2
+        node = _parent(tree, node)
     return leaf
 
 
@@ -138,12 +141,12 @@ def _home_distances(packed, start, end, tile):
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
 def _leaf_self_query(tree, k):
     """Share the initial descent and distances within each query leaf."""
-    first_leaf = len(tree.is_leaf) // 2
+    n_leaves = (len(tree.is_leaf) + 1) // 2
     max_size = 0
-    for leaf in range(first_leaf, len(tree.is_leaf)):
+    for rank in range(n_leaves):
+        leaf = _leaf_at(tree, rank)
         max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
-    # The standard trees have at most 40 points per leaf. Bound per-worker
-    # storage to 16 KiB even when given a tree with unusually large leaves.
+    # Bound per-worker storage to 16 KiB even for unusually large leaves.
     if max_size > 64:
         return _packed_self_query(tree, k)
     packed = tree.data[tree.idx_array]
@@ -151,12 +154,13 @@ def _leaf_self_query(tree, k):
     distances = np.empty((n, k), np.float32)
     indices = np.empty((n, k), np.int32)
     block = 8
-    for chunk in numba.prange((len(tree.is_leaf) - first_leaf + block - 1) // block):
-        first = first_leaf + chunk * block
+    for chunk in numba.prange((n_leaves + block - 1) // block):
+        first = chunk * block
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
         tile = np.empty((max_size, max_size), np.float32)
-        for leaf in range(first, min(first + block, len(tree.is_leaf))):
+        for rank in range(first, min(first + block, n_leaves)):
+            leaf = _leaf_at(tree, rank)
             home = _query_start(tree, leaf)
             start, end = tree.idx_start[leaf], tree.idx_end[leaf]
             if home:
@@ -237,7 +241,7 @@ def _query_batch(
                     if weight < cap:
                         source, target, cap = i, j, weight
         else:
-            left = 2 * node + 1
+            left = _left_child(tree, node)
             right = left + 1
             dl = _batch_bound(tree, query, left, node_components, minima)
             dr = _batch_bound(tree, query, right, node_components, minima)
@@ -341,7 +345,7 @@ def _query_leaf(
 
         # A child can be discarded for the whole leaf only if it cannot
         # improve even the loosest surviving radius. Push the farther first.
-        left = 2 * node + 1
+        left = _left_child(tree, node)
         right = left + 1
         dl = max(minima[left], _box_gap(tree.node_bounds, leaf, left))
         dr = max(minima[right], _box_gap(tree.node_bounds, leaf, right))
@@ -368,7 +372,8 @@ def _search_leaves(
 ):
     # Components and their caps are frozen. Each point has exactly one
     # writer, even if its component spans many leaves.
-    for leaf in numba.prange(len(tree.is_leaf) // 2, len(tree.is_leaf)):
+    for rank in numba.prange((len(tree.is_leaf) + 1) // 2):
+        leaf = _leaf_at(tree, rank)
         _query_leaf(
             tree, leaf, components, node_components, core, minima, targets, lower, upper
         )

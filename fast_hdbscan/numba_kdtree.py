@@ -658,12 +658,36 @@ def deheap_sort(distances, indices):
 
 
 # Depth-first search needs at most one pending sibling per level. The
-# balanced, heap-indexed tree is limited to int32 node counts.
+# adaptive builder also enforces this limit on unbalanced paths.
 _STACK_SIZE = 32
 
 # Self queries use sorted insertion through 64 neighbors plus the point
 # itself. Wider requests retain the general heap-based query.
 _SELF_QUERY_WIDTH = 65
+
+
+@numba.njit(inline="always")
+def _left_child(tree, node):
+    # Both layouts allocate siblings together, left first. Numba resolves
+    # the layout at compile time from the tree's named tuple type.
+    if hasattr(tree, "children"):
+        return tree.children[node]
+    return 2 * node + 1
+
+
+@numba.njit(inline="always")
+def _parent(tree, node):
+    if hasattr(tree, "parents"):
+        return tree.parents[node]
+    return (node - 1) // 2
+
+
+@numba.njit(inline="always")
+def _leaf_at(tree, rank):
+    """Translate a position in spatial order to its node index."""
+    if hasattr(tree, "leaves"):
+        return tree.leaves[rank]
+    return len(tree.is_leaf) // 2 + np.intp(rank)
 
 
 @numba.njit(inline="always")
@@ -690,7 +714,7 @@ def _node_distance(tree, node, point, leaf_query):
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)
 def _descend(tree, node, point, limit, stack, bounds, size, leaf_query=False):
-    left = 2 * node + 1
+    left = _left_child(tree, node)
     right = left + 1
     dl = _node_distance(tree, left, point, leaf_query)
     dr = _node_distance(tree, right, point, leaf_query)
@@ -775,12 +799,10 @@ def _query_point(
                     # The caller has already filled this row of the symmetric
                     # tile. Consume it in the same order as a regular scan.
                     pass
-                elif dim == 2:
-                    _leaf_distances(packed, point, start, end, scratch, 2)
-                elif dim == 3:
-                    _leaf_distances(packed, point, start, end, scratch, 3)
                 elif home is not None and (
-                    (dim == 4 and len(distances) <= 10)
+                    # Adaptive trees serve only the short 4D and 5D scans.
+                    hasattr(tree, "leaves")
+                    or (dim == 4 and len(distances) <= 10)
                     or (dim == 5 and len(distances) <= 16)
                 ):
                     if dim == 4:
@@ -793,6 +815,10 @@ def _query_point(
                         )
                     # The screen has already inserted all qualifying points.
                     end = start
+                elif dim == 2:
+                    _leaf_distances(packed, point, start, end, scratch, 2)
+                elif dim == 3:
+                    _leaf_distances(packed, point, start, end, scratch, 3)
                 else:
                     # Keep the same reduction order as the outgoing-edge
                     # search for wider vectors, including near-ties in 5D.
@@ -829,7 +855,7 @@ def _query_point(
             # sibling can improve the current radius, then descend normally.
             while ancestor:
                 sibling = ancestor - 1 if ancestor % 2 == 0 else ancestor + 1
-                ancestor = (ancestor - 1) // 2
+                ancestor = _parent(tree, ancestor)
                 if _node_distance(tree, sibling, point, True) < limit:
                     node = sibling
                     break
@@ -867,11 +893,13 @@ def _packed_self_query(tree, k):
     n = len(packed)
     distances = np.empty((n, k), dtype=np.float32)
     indices = np.empty((n, k), dtype=np.int32)
-    first_leaf = len(tree.is_leaf) // 2
+    n_leaves = (len(tree.is_leaf) + 1) // 2
     max_size = 0
-    for leaf in range(first_leaf, len(tree.is_leaf)):
+    for rank in range(n_leaves):
+        leaf = _leaf_at(tree, rank)
         max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
-    for leaf in numba.prange(first_leaf, len(tree.is_leaf)):
+    for rank in numba.prange(n_leaves):
+        leaf = _leaf_at(tree, rank)
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
         scratch = np.empty(max_size, np.float32)

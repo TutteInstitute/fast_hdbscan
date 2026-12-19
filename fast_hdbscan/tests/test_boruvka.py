@@ -362,7 +362,14 @@ def test_query_other_points(k):
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize(
     "dim,n,clustered",
-    [(2, 17000, False), (3, 17000, True), (20, 2053, False), (15, 12289, True)],
+    [
+        (2, 17000, False),
+        (3, 17000, True),
+        (4, 17000, True),
+        (5, 17000, True),
+        (20, 2053, False),
+        (15, 12289, True),
+    ],
 )
 def test_parallel_determinism(dim, n, clustered, algorithm):
     # Exercise parallel construction, blocked kNN and component projections.

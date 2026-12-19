@@ -5,6 +5,7 @@ from collections import namedtuple
 import numba
 import numpy as np
 
+from .adaptive_kdtree import _build_adaptive_kdtree
 from .boruvka_sesqui import (
     _leaf_self_query,
     _node_min_cores,
@@ -15,6 +16,7 @@ from .boruvka_sesqui import (
 from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
+    build_kdtree,
     parallel_tree_query,
     _SELF_QUERY_WIDTH,
     _self_query_mode,
@@ -23,6 +25,9 @@ from .numba_kdtree import (
     _blocked_self_query,
     rdist,
     _descend,
+    _leaf_at,
+    _left_child,
+    _parent,
     _packed_self_query,
     _STACK_SIZE,
 )
@@ -101,7 +106,7 @@ def update_component_vectors(
             else:
                 node_components[node] = component
         else:
-            left = 2 * node + 1
+            left = _left_child(tree, node)
             if node_components[left] == node_components[left + 1]:
                 node_components[node] = node_components[left]
 
@@ -497,7 +502,8 @@ def _needs_batch_bounds(count, components, upper):
 @numba.njit(cache=NUMBA_CACHE)
 def _propagate_bounds(tree, components, node_components, targets, lower, upper):
     """Reduce certified mixed-leaf edges after all their writers have finished."""
-    for leaf in range(len(node_components) // 2, len(node_components)):
+    for rank in range((len(node_components) + 1) // 2):
+        leaf = _leaf_at(tree, rank)
         if node_components[leaf] >= 0:
             continue
         for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
@@ -525,13 +531,14 @@ def _search_batch_pass(
 ):
     """Share a shrinking radius across nearby points of one component."""
     block = 64
-    first = len(node_components) // 2
-    for batch in numba.prange((len(node_components) - first + block - 1) // block):
+    n_leaves = (len(node_components) + 1) // 2
+    for batch in numba.prange((n_leaves + block - 1) // block):
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
         recent = np.full(256, -1, np.int32)
-        start = first + batch * block
-        for leaf in range(start, min(start + block, len(node_components))):
+        start = batch * block
+        for rank in range(start, min(start + block, n_leaves)):
+            leaf = _leaf_at(tree, rank)
             c = node_components[leaf]
             if c < 0:
                 if not mixed:
@@ -560,11 +567,11 @@ def _search_batch_pass(
             if (
                 tree.data.shape[1] <= 3
                 and leaf > 0
-                and node_components[(leaf - 1) // 2] == c
+                and node_components[_parent(tree, leaf)] == c
             ):
                 if leaf % 2 == 0:
                     continue
-                query = (leaf - 1) // 2
+                query = _parent(tree, leaf)
 
             cap = upper[c]
             slot = c % len(recent)
@@ -698,6 +705,20 @@ def _query_width(k, dim):
         elif k <= 10 and dim <= 2:
             extra = 2
     return k + 1 + extra
+
+
+def _build_sesqui_tree(data, min_samples, sample_weights=None):
+    """Select the tree for both the initial neighbors and the MST rounds."""
+    dim = data.shape[1]
+    # Weighted queries can require a wider list than min_samples implies.
+    # Use the adaptive layout only for the small screened candidate lists.
+    if sample_weights is None and (
+        (dim == 4 and min_samples <= 9) or (dim == 5 and min_samples <= 15)
+    ):
+        # A cap near 50 balances box visits against candidate scans. Actual
+        # leaf occupancy depends on the local distribution of the points.
+        return _build_adaptive_kdtree(data, 52)
+    return build_kdtree(data, leaf_size=10 if dim <= 3 else 20 if dim <= 5 else 40)
 
 
 @numba.njit(cache=NUMBA_CACHE)

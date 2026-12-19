@@ -172,11 +172,14 @@ def main():
                     ).fit(x),
                 }
                 if args.knn:
-                    leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
-                    tree = build_kdtree(x, leaf_size=leaf_size)
                     leaf_query = args.algorithm == "boruvka_sesqui" and hasattr(
                         boruvka, "_leaf_self_query"
                     )
+                    if leaf_query and hasattr(boruvka, "_build_sesqui_tree"):
+                        tree = boruvka._build_sesqui_tree(x, k)
+                    else:
+                        leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
+                        tree = build_kdtree(x, leaf_size=leaf_size)
                     if hasattr(boruvka, "_query_neighbors"):
                         width = min(args.n, boruvka._query_width(k, dim))
                         if leaf_query:
@@ -208,7 +211,11 @@ def main():
                 if args.knn:
                     row["retained_neighbors"] = width - 1
                     if leaf_query and dim <= 5 and width <= boruvka._SELF_QUERY_WIDTH:
-                        row["knn_algorithm"] = "leaf_kd_tree"
+                        row["knn_algorithm"] = (
+                            "adaptive_leaf_kd_tree"
+                            if hasattr(tree, "leaves")
+                            else "leaf_kd_tree"
+                        )
                     elif hasattr(boruvka, "_self_query_mode"):
                         mode = boruvka._self_query_mode(tree, width)
                         row["knn_algorithm"] = {

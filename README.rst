@@ -63,6 +63,12 @@ with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesq
 In up to five dimensions the initial neighbor search usually starts in
 each point's own KD-tree leaf. Points in that leaf share pairwise distances.
 When ties could change the neighbor order, the search starts at the root.
+For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
+the same variable-depth tree serves both the neighbor search and the MST.
+It splits wide boxes at their midpoint and uses the local mean near the
+leaves. Equal-distance ties can resolve differently from the balanced
+tree, which can affect membership probabilities. Changing the number
+of workers preserves neighbor and edge order.
 During MST construction it batches points in leaves
 that belong to a single component and finds one outgoing edge per batch.
 Late in the search, mixed leaves can supply distance bounds for both ends
