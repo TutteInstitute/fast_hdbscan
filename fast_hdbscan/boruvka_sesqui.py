@@ -150,6 +150,11 @@ def _leaf_self_query(tree, k):
     if max_size > 64:
         return _packed_self_query(tree, k)
     packed = tree.data[tree.idx_array]
+    # Keep rows for exact checks and the symmetric tile. Only 5D screens
+    # need another layout, shared by all workers for this query.
+    columns = packed
+    if packed.shape[1] == 5 and (hasattr(tree, "leaves") or k <= 16):
+        columns = np.ascontiguousarray(packed.T)
     n = len(packed)
     distances = np.empty((n, k), np.float32)
     indices = np.empty((n, k), np.int32)
@@ -182,6 +187,7 @@ def _leaf_self_query(tree, k):
                     bounds,
                     tile[pos - start],
                     home,
+                    columns,
                 )
     return distances, indices
 

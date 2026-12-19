@@ -67,10 +67,11 @@ For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
 the same variable-depth tree serves both the neighbor search and the MST.
 It splits wide boxes at their midpoint and uses the local mean near the
 leaves. Equal-distance ties can resolve differently from the balanced
-tree, which can affect membership probabilities. In 4D the neighbor
+tree, which can affect membership probabilities. In 4D and 5D the neighbor
 search screens eight candidates at a time, then checks surviving
-distances exactly in leaf order. Changing the number of workers
-preserves neighbor and edge order.
+distances exactly in leaf order. The 5D screen uses a temporary copy
+grouped by coordinate (20 extra bytes per point, shared across workers).
+Changing the number of workers preserves neighbor and edge order.
 During MST construction it batches points in leaves
 that belong to a single component and finds one outgoing edge per batch.
 Late in the search, mixed leaves can supply distance bounds for both ends

@@ -757,19 +757,22 @@ def _leaf_distances(data, point, start, end, scratch, dim):
 
 
 @intrinsic
-def _mask_eight_4d(typingctx, packed, point, start, bound):
-    """Screen eight contiguous float32 rows. The first row is bit zero."""
+def _mask_eight(typingctx, packed, point, start, bound, columns):
+    """Screen eight 4D rows or eight positions in each of five columns."""
+    by_axis = isinstance(columns, numba.types.Array)
+    source = columns if by_axis else packed
     if (
-        packed.dtype != numba.float32
+        source.dtype != numba.float32
         or point.dtype != numba.float32
-        or packed.layout != "C"
+        or source.layout != "C"
         or point.layout != "C"
         or bound != numba.float32
     ):
         return None
 
     def codegen(context, builder, sig, args):
-        rows = context.make_array(sig.args[0])(context, builder, args[0])
+        src = 4 if by_axis else 0
+        values = context.make_array(sig.args[src])(context, builder, args[src])
         query = context.make_array(sig.args[1])(context, builder, args[1])
         f32, i32 = ir.FloatType(), ir.IntType(32)
         vector = ir.VectorType(f32, 8)
@@ -780,15 +783,26 @@ def _mask_eight_4d(typingctx, packed, point, start, bound):
             first = builder.insert_element(undef, value, i32(0))
             return builder.shuffle_vector(first, undef, ir.Constant(lanes, [0] * 8))
 
-        # Deinterleave in registers. LLVM chooses the native vector width.
-        offset = builder.mul(args[2], args[2].type(4))
-        ptr = builder.gep(rows.data, [offset])
-        block = ir.VectorType(f32, 32)
-        data = builder.load(builder.bitcast(ptr, block.as_pointer()), align=4)
+        # LLVM chooses the native vector width. Four interleaved coordinates
+        # shuffle cheaply. For five, load a contiguous vector per coordinate.
+        if by_axis:
+            length = builder.extract_value(values.shape, 1)
+        else:
+            offset = builder.mul(args[2], args[2].type(4))
+            ptr = builder.gep(values.data, [offset])
+            block = ir.VectorType(f32, 32)
+            data = builder.load(builder.bitcast(ptr, block.as_pointer()), align=4)
         total = ir.Constant(vector, None)
-        for axis in range(4):
-            order = ir.Constant(lanes, list(range(axis, 32, 4)))
-            coords = builder.shuffle_vector(data, data, order)
+        for axis in range(5 if by_axis else 4):
+            if by_axis:
+                offset = builder.add(args[2], builder.mul(length, length.type(axis)))
+                ptr = builder.gep(values.data, [offset])
+                coords = builder.load(
+                    builder.bitcast(ptr, vector.as_pointer()), align=4
+                )
+            else:
+                order = ir.Constant(lanes, list(range(axis, 32, 4)))
+                coords = builder.shuffle_vector(data, data, order)
             x = builder.load(builder.gep(query.data, [i32(axis)]))
             diff = builder.fsub(broadcast(x), coords)
             term = builder.fmul(diff, diff, flags=("contract",))
@@ -799,7 +813,7 @@ def _mask_eight_4d(typingctx, packed, point, start, bound):
             hits = builder.shuffle_vector(hits, hits, reverse)
         return builder.zext(builder.bitcast(hits, ir.IntType(8)), ir.IntType(64))
 
-    return numba.types.uint64(packed, point, start, bound), codegen
+    return numba.types.uint64(packed, point, start, bound, columns), codegen
 
 
 @intrinsic
@@ -813,22 +827,29 @@ def _first_set_bit(typingctx, bits):
 
 
 @numba.njit(inline="always")
-def _screen_leaf(packed, point, start, end, distances, indices, limit, dim):
+def _screen_leaf(
+    packed, point, start, end, distances, indices, limit, dim, columns=None
+):
     # Constant-width arithmetic can be reassociated. Use it only to reject
     # candidates, with slack for both reductions of at most five squared
     # terms and a floor for underflow. Only rdist may accept a neighbor.
     scale = np.float32(1 + 32 * np.finfo(np.float32).eps)
     floor = np.float32(32 * np.finfo(np.float32).tiny)
     bound = limit * scale + floor
-    if not numba.config.DISABLE_JIT and dim == 4 and 8 <= end - start <= 64:
+    if (
+        not numba.config.DISABLE_JIT
+        and (dim == 4 or columns is not None)
+        and 8 <= end - start <= 64
+    ):
         # A single mask covers this leaf. Overlap the last group with the
         # previous one to stay inside the leaf, combining duplicate bits.
         bits = np.uint64(0)
         pos = start
         while pos < end - 8:
-            bits |= _mask_eight_4d(packed, point, pos, bound) << np.uint64(pos - start)
+            group = _mask_eight(packed, point, pos, bound, columns)
+            bits |= group << np.uint64(pos - start)
             pos += 8
-        tail = _mask_eight_4d(packed, point, end - 8, bound)
+        tail = _mask_eight(packed, point, end - 8, bound, columns)
         bits |= tail << np.uint64(end - 8 - start)
         # The radius can only shrink. Recheck survivors in packed order so
         # equal distances have the same priority as in the scalar search.
@@ -857,7 +878,16 @@ def _screen_leaf(packed, point, start, end, distances, indices, limit, dim):
 
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
 def _query_point(
-    tree, point, distances, indices, stack, bounds, packed=None, scratch=None, home=None
+    tree,
+    point,
+    distances,
+    indices,
+    stack,
+    bounds,
+    packed=None,
+    scratch=None,
+    home=None,
+    columns=None,
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
@@ -891,7 +921,15 @@ def _query_point(
                         )
                     else:
                         limit = _screen_leaf(
-                            packed, point, start, end, distances, indices, limit, 5
+                            packed,
+                            point,
+                            start,
+                            end,
+                            distances,
+                            indices,
+                            limit,
+                            5,
+                            columns,
                         )
                     # The screen has already inserted all qualifying points.
                     end = start
@@ -944,7 +982,9 @@ def _query_point(
 
 
 @numba.njit(inline="always")
-def _packed_row(tree, packed, pos, distances, indices, stack, bounds, scratch, home):
+def _packed_row(
+    tree, packed, pos, distances, indices, stack, bounds, scratch, home, columns=None
+):
     row = tree.idx_array[pos]
     distances[row, :] = np.inf
     indices[row, :] = -1
@@ -958,6 +998,7 @@ def _packed_row(tree, packed, pos, distances, indices, stack, bounds, scratch, h
         packed,
         scratch,
         home,
+        columns,
     )
     for col in range(indices.shape[1]):
         idx = indices[row, col]

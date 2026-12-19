@@ -89,22 +89,26 @@ def test_adaptive_leaf_queries_match_root_on_ties(dim, width):
             np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("dim", [4, 5])
 @pytest.mark.parametrize("width", [6, 8, 64])
-def test_4d_screen_matches_stable_scan(width):
+def test_screen_matches_stable_scan(dim, width):
     # Offset the leaf and end it at the last row, including partial groups
     # and the high bit of a full mask. Every eighth row ties for best.
     start = 3
     rng = np.random.default_rng(787)
-    x = rng.normal(size=(start + 65, 4)).astype(np.float32)
+    x = rng.normal(size=(start + 65, dim)).astype(np.float32)
     x /= np.linalg.norm(x, axis=1)[:, None]
     x[start + 7 :: 8] = 0
-    point = np.zeros(4, np.float32)
+    point = np.zeros(dim, np.float32)
     for size in range(1, 66):
         end = start + size
+        columns = np.ascontiguousarray(x[:end].T) if dim == 5 else None
         for radius in (np.float32(1), np.float32(np.inf)):
             ds = np.full(width, radius, np.float32)
             ids = np.full(width, -1, np.int32)
-            limit = _screen_leaf(x[:end], point, start, end, ds, ids, radius, 4)
+            limit = _screen_leaf(
+                x[:end], point, start, end, ds, ids, radius, dim, columns
+            )
             candidates = [(rdist(point, x[i]), i) for i in range(start, end)]
             expected = sorted(pair for pair in candidates if pair[0] < radius)[:width]
             expected.extend([(radius, -1)] * (width - len(expected)))
