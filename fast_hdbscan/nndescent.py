@@ -1,12 +1,8 @@
 """
 PyNNDescent-based approximate nearest neighbor support for fast_hdbscan.
 
-This module provides functions to build KNN graphs using pynndescent for
-arbitrary distance metrics, and to compute MSTs from those KNN graphs
-via Kruskal's algorithm.
-
-pynndescent is an optional dependency — it is only imported when a metric
-other than 'euclidean' or 'precomputed' is used.
+The shared graph builder supports the Kruskal path and the experimental
+Boruvka search in boruvka_nndescent. PyNNDescent is an optional dependency.
 
 Rich Hakim & Leland McInnes 2026_03_06.
 """
@@ -30,9 +26,8 @@ def _check_pynndescent_available():
         return True
     except ImportError:
         raise ImportError(
-            "The pynndescent package is required to use metrics other than "
-            "'euclidean' and 'precomputed'. Install it with:\n"
-            "    pip install pynndescent\n"
+            "This MST backend requires PyNNDescent >= 0.8. Install it with:\n"
+            "    pip install 'pynndescent>=0.8'\n"
             "or:\n"
             "    pip install fast_hdbscan[nndescent]"
         )

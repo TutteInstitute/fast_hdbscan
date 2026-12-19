@@ -180,7 +180,7 @@ fast_hdbscan requires:
 
 if you need more than just Euclidean distance, or support for high dimensional data, you will also need:
 
- * pynndescent
+ * pynndescent >= 0.8
 
 fast_hdbscan can be installed via pip:
 
