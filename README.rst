@@ -85,6 +85,19 @@ In higher dimensions points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
 The default remains ``algorithm="boruvka"``.
 
+For low-dimensional data, ``algorithm="wspd"`` selects an experimental
+implementation of `MemoGFK (Wang et al., SIGMOD 2021)
+<https://www.cs.ucr.edu/~ygu/papers/SIGMOD21/hdbscan.pdf>`_.
+It reuses the exact neighbor search, refines the KD-tree to singleton
+leaves and finds the minimum mutual-reachability edge between each
+well-separated pair of subtrees. Kruskal processes these edges in
+increasing weight ranges. The candidate buffers use linear space in the
+number of points, but the work can be quadratic and grows quickly with
+dimension. Equal weights can lead to different trees and cluster assignments.
+Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
+``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
+Euclidean distances directly.
+
 Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
 from every MST backend by weight, then by the first and second endpoints
 as stored. This preserves HDBSCAN's existing tie order. Earlier versions

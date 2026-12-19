@@ -272,9 +272,10 @@ def test_leaf_minima_reach_compiled_parallel_search():
         np.testing.assert_array_equal(a, b)
 
 
-def test_leaf_estimator_consumers():
+@pytest.mark.parametrize("algorithm", [ALGORITHM, "wspd"])
+def test_leaf_estimator_consumers(algorithm):
     x, _ = make_blobs(n_samples=300, centers=3, cluster_std=0.4, random_state=0)
-    options = dict(algorithm=ALGORITHM, min_samples=5, min_cluster_size=10)
+    options = dict(algorithm=algorithm, min_samples=5, min_cluster_size=10)
     model = HDBSCAN(**options, prediction_data=True).fit(x)
     labels, probabilities = fast_hdbscan(x, **options)
     np.testing.assert_array_equal(model.labels_, labels)
@@ -284,7 +285,7 @@ def test_leaf_estimator_consumers():
     assert certain.any()
     np.testing.assert_array_equal(predicted[certain], labels[certain])
     assert np.isfinite(model.relative_validity_)
-    layered = PLSCAN(algorithm=ALGORITHM, min_samples=5).fit(x)
+    layered = PLSCAN(algorithm=algorithm, min_samples=5).fit(x)
     assert layered.cluster_layers_
     assert layered.labels_.shape == (len(x),)
 

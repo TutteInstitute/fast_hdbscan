@@ -734,6 +734,24 @@ def _query_neighbors(tree, k, leaf_queries=False):
 
 
 @numba.njit(cache=NUMBA_CACHE)
+def _neighbors_with_self(tree, k, leaf_queries):
+    """Return squared distances and reserve column zero for self, even on ties."""
+    distances, neighbors = _query_neighbors(tree, k, leaf_queries)
+    # A self-query need not return its own ID first (or at all) among
+    # zero-distance ties. Reserve column zero for it before slicing it away.
+    for i in range(len(neighbors)):
+        if neighbors[i, 0] != i:
+            for col in range(1, k):
+                if distances[i, col] != 0:
+                    break
+                if neighbors[i, col] == i:
+                    neighbors[i, col] = neighbors[i, 0]
+                    break
+            neighbors[i, 0] = i
+    return distances, neighbors
+
+
+@numba.njit(cache=NUMBA_CACHE)
 def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     """Share initialization, bounds and component merges across both traversals."""
     leaf_queries = numba.literally(leaf_queries)
@@ -746,18 +764,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     else:
         k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
 
-    distances, neighbors = _query_neighbors(tree, k, leaf_queries)
-    # A self-query need not return its own ID first (or at all) among
-    # zero-distance ties. Reserve column zero for it before slicing it away.
-    for i in range(n):
-        if neighbors[i, 0] != i:
-            for col in range(1, k):
-                if distances[i, col] != 0:
-                    break
-                if neighbors[i, col] == i:
-                    neighbors[i, col] = neighbors[i, 0]
-                    break
-            neighbors[i, 0] = i
+    distances, neighbors = _neighbors_with_self(tree, k, leaf_queries)
 
     edges = np.empty((n - 1, 3), dtype=np.float64)
     if weighted:

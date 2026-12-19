@@ -1,4 +1,4 @@
-"""Time exact Euclidean Boruvka and full fits on paired inputs.
+"""Time exact Euclidean MSTs and full fits on paired inputs.
 
 Run this file twice, with separate NUMBA_CACHE_DIRs. For example, from the
 project root with a copy of the main checkout in ../main:
@@ -8,6 +8,8 @@ project root with a copy of the main checkout in ../main:
 
 To compare point and leaf searches in this checkout, run with --save refs
 and then --algorithm boruvka_sesqui --check refs, using different output paths.
+Use --algorithm wspd for MemoGFK. Start with --dimensions 2 3 --n 10000
+--min-samples 5 as the number of pairs can grow quickly with dimension.
 Use --native to include quitefastmst >= 0.9.1 on one thread.
 The optional native comparison uses M=k, so it also produces neighbor data.
 Use --knn to time the initial neighbor pass separately on a prebuilt tree.
@@ -80,7 +82,7 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "--algorithm", choices=["boruvka", "boruvka_sesqui"], default="boruvka"
+        "--algorithm", choices=["boruvka", "boruvka_sesqui", "wspd"], default="boruvka"
     )
     parser.add_argument("--n", type=int, default=50_000)
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
@@ -151,7 +153,7 @@ def main():
         quitefastmst.omp_set_num_threads(1)
         metadata["quitefastmst"] = quitefastmst.__version__
         metadata["native_algorithm"] = (
-            "sesqui_kd_tree" if args.algorithm == "boruvka_sesqui" else "single_kd_tree"
+            "single_kd_tree" if args.algorithm == "boruvka" else "sesqui_kd_tree"
         )
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
@@ -172,7 +174,7 @@ def main():
                     ).fit(x),
                 }
                 if args.knn:
-                    leaf_query = args.algorithm == "boruvka_sesqui" and hasattr(
+                    leaf_query = args.algorithm in ("boruvka_sesqui", "wspd") and hasattr(
                         boruvka, "_leaf_self_query"
                     )
                     if leaf_query and hasattr(boruvka, "_build_sesqui_tree"):
@@ -181,7 +183,11 @@ def main():
                         leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
                         tree = build_kdtree(x, leaf_size=leaf_size)
                     if hasattr(boruvka, "_query_neighbors"):
-                        width = min(args.n, boruvka._query_width(k, dim))
+                        width = (
+                            k + 1
+                            if args.algorithm == "wspd"
+                            else min(args.n, boruvka._query_width(k, dim))
+                        )
                         if leaf_query:
                             calls["knn"] = lambda: boruvka._query_neighbors(
                                 tree, width, True

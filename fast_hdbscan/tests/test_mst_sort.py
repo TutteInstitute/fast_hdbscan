@@ -69,7 +69,7 @@ def test_parallel_mst_sort_stable_across_block_boundaries():
         numba.set_num_threads(previous)
 
 
-@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui", "kruskal"])
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui", "wspd", "kruskal"])
 def test_estimators_share_mst_order(algorithm, monkeypatch):
     data, _ = make_blobs(n_samples=700, n_features=4, centers=5, random_state=14)
     data = data.astype(np.float32)
