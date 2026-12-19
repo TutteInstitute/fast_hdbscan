@@ -975,64 +975,54 @@ def get_cluster_labelling_at_cut(linkage_tree, cut, min_cluster_size):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def get_cluster_label_vector(
-    tree,
-    clusters,
-    cluster_selection_epsilon,
-    n_samples,
-):
-    if len(tree.parent) == 0 or len(clusters) == 0:
-        return np.full(n_samples, -1, dtype=np.intp)
-    root_cluster = tree.parent.min()
+def _ordered_clusters(clusters):
+    for i in range(1, len(clusters)):
+        if clusters[i] < clusters[i - 1]:
+            return np.sort(clusters)
+    return clusters
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def get_cluster_label_vector(tree, clusters, cluster_selection_epsilon, n_samples):
     result = np.full(n_samples, -1, dtype=np.intp)
-    cluster_label_map = {c: n for n, c in enumerate(np.sort(clusters))}
+    if len(tree.parent) == 0 or len(clusters) == 0:
+        return result
 
-    disjoint_set = ds_rank_create(max(tree.parent.max() + 1, tree.child.max() + 1))
-    clusters = set(clusters)
+    root = tree.parent.min()
+    count = max(tree.parent.max(), tree.child.max()) - root + 1
+    labels = np.full(count, -1, dtype=np.intp)
+    for label, cluster in enumerate(_ordered_clusters(clusters)):
+        labels[cluster - root] = label
 
-    for n in range(tree.parent.shape[0]):
-        child = tree.child[n]
-        parent = tree.parent[n]
-        if child not in clusters:
-            # Data points at lambda=0 fell out at distance=inf — they came
-            # from bridge edges joining disconnected MSF components. Without
-            # this guard, the DSU unions them into whichever cluster their
-            # bridge-created parent resolves to, which can merge points
-            # across components (violating cannot-link constraints or
-            # producing spurious cross-component cluster assignments).
-            if child < n_samples and tree.lambda_val[n] == 0.0:
-                continue
-            ds_union_by_rank(disjoint_set, parent, child)
-
+    # The root component has its own noise cutoff when selecting one cluster.
+    # Leave it marked -1 while propagating labels, even if it was selected.
+    labels[0] = -1
+    cutoff = 0.0
     if len(clusters) == 1:
-        # A point that is never a child is never unioned, so its slot is never read.
-        max_lambda = tree.lambda_val[tree.parent == root_cluster].max()
-        point_lambdas = np.empty(root_cluster, dtype=tree.lambda_val.dtype)
-        for n in range(tree.child.shape[0]):
-            if tree.child[n] < root_cluster:
-                point_lambdas[tree.child[n]] = tree.lambda_val[n]
-
-    for n in range(root_cluster):
-        cluster = ds_find(disjoint_set, n)
-        if cluster < root_cluster:
-            result[n] = -1
-        elif cluster == root_cluster:
-            if len(clusters) == 1:
-                cur_lambda = point_lambdas[n]
-                if cluster_selection_epsilon > 0.0:
-                    if cur_lambda >= 1 / cluster_selection_epsilon:
-                        result[n] = cluster_label_map[cluster]
-                    else:
-                        result[n] = -1
-                elif cur_lambda >= max_lambda:
-                    result[n] = cluster_label_map[cluster]
-                else:
-                    result[n] = -1
-            else:
-                result[n] = -1
+        if cluster_selection_epsilon > 0.0:
+            cutoff = 1.0 / cluster_selection_epsilon
         else:
-            result[n] = cluster_label_map[cluster]
+            for i in range(len(tree.parent)):
+                if tree.parent[i] == root:
+                    cutoff = max(cutoff, tree.lambda_val[i])
 
+    # Condensation emits a cluster before its descendants. A selected child
+    # starts a new component, otherwise it inherits the parent's label.
+    for i in range(len(tree.parent)):
+        child = tree.child[i]
+        label = labels[tree.parent[i] - root]
+        if child >= root:
+            if labels[child - root] < 0:
+                labels[child - root] = label
+        elif tree.lambda_val[i] != 0.0:
+            # Zero-lambda points are bridges between disconnected components.
+            if label >= 0:
+                result[child] = label
+            elif len(clusters) == 1 and tree.lambda_val[i] >= cutoff:
+                if clusters[0] != root:
+                    # Preserve the previous root lookup for an invalid selection.
+                    raise KeyError(root)
+                result[child] = 0
     return result
 
 
@@ -1049,25 +1039,37 @@ def max_lambdas(tree, clusters):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def get_point_membership_strength_vector(tree, clusters, labels):
+def cluster_deaths(tree):
+    """Largest direct unit-weight fall-out lambda for each cluster."""
+    root = tree.parent.min()
+    count = max(tree.parent.max(), tree.child.max()) - root + 1
+    deaths = np.zeros(count, dtype=np.float64)
+    for i in range(len(tree.parent)):
+        if tree.child_size[i] == 1:
+            parent = tree.parent[i] - root
+            deaths[parent] = max(deaths[parent], tree.lambda_val[i])
+    return deaths
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def get_point_membership_strength_vector(tree, clusters, labels, deaths=None):
     result = np.zeros(labels.shape[0], dtype=np.float32)
-    deaths = max_lambdas(tree, set(clusters))
-    root_cluster = tree.parent.min()
-    cluster_index_map = {n: c for n, c in enumerate(np.sort(clusters))}
-
-    for n in range(tree.child.shape[0]):
-        point = tree.child[n]
-        if point >= root_cluster or labels[point] < 0:
+    if len(clusters) == 0 or len(tree.parent) == 0:
+        return result
+    if deaths is None:
+        deaths = cluster_deaths(tree)
+    root = tree.parent.min()
+    by_label = deaths[_ordered_clusters(clusters) - root]
+    for i in range(len(tree.child)):
+        point = tree.child[i]
+        if point >= root or labels[point] < 0:
             continue
-
-        cluster = cluster_index_map[labels[point]]
-        max_lambda = deaths[cluster]
-        if max_lambda == 0.0 or not np.isfinite(tree.lambda_val[n]):
+        death = by_label[labels[point]]
+        value = tree.lambda_val[i]
+        if death == 0.0 or not np.isfinite(value):
             result[point] = 1.0
         else:
-            lambda_val = min(tree.lambda_val[n], max_lambda)
-            result[point] = lambda_val / max_lambda
-
+            result[point] = min(value, death) / death
     return result
 
 

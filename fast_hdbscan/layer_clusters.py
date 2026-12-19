@@ -3,6 +3,7 @@ import numba
 
 from .mst_sort import sort_mst_edges
 from .cluster_trees import (
+    cluster_deaths,
     condense_tree,
     extract_leaves,
     get_cluster_label_vector,
@@ -248,7 +249,7 @@ def compute_total_persistence(births, deaths, lambda_deaths):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def extract_clusters_by_id(condensed_tree, selected_ids):
+def extract_clusters_by_id(condensed_tree, selected_ids, deaths=None):
     labels = get_cluster_label_vector(
         condensed_tree,
         selected_ids,
@@ -256,7 +257,7 @@ def extract_clusters_by_id(condensed_tree, selected_ids):
         n_samples=condensed_tree.parent[0],
     )
     strengths = get_point_membership_strength_vector(
-        condensed_tree, selected_ids, labels
+        condensed_tree, selected_ids, labels, deaths
     )
     return labels, strengths
 
@@ -406,6 +407,7 @@ def build_cluster_layers(
     if verbose:
         print("MST to linkage tree complete.")
         print("Finding optimal resolution layers ...")
+    layer_deaths = None
     if base_n_clusters is not None:
         leaves, clusters, strengths = _binary_search_for_n_clusters(
             uncondensed_tree, base_n_clusters, n_samples=n_samples
@@ -425,8 +427,9 @@ def build_cluster_layers(
         )
         leaves = extract_leaves(condensed_tree)
         clusters = get_cluster_label_vector(condensed_tree, leaves, 0.0, n_samples)
+        layer_deaths = cluster_deaths(condensed_tree)
         strengths = get_point_membership_strength_vector(
-            condensed_tree, leaves, clusters
+            condensed_tree, leaves, clusters, layer_deaths
         )
 
     mask = condensed_tree.child >= n_samples
@@ -468,13 +471,17 @@ def build_cluster_layers(
         max_layers=max_layers - 1,  # Reserve one slot for base layer
     )
 
+    if len(selected_peaks) and layer_deaths is None:
+        layer_deaths = cluster_deaths(condensed_tree)
     for peak in selected_peaks:
         best_birth = sizes[peak]
         persistence = total_persistence[peak]
         selected_clusters = (
             np.where((births <= best_birth) & (deaths > best_birth))[0] + n_samples
         )
-        labels, strengths = extract_clusters_by_id(condensed_tree, selected_clusters)
+        labels, strengths = extract_clusters_by_id(
+            condensed_tree, selected_clusters, layer_deaths
+        )
         cluster_layers.append(labels)
         membership_strength_layers.append(strengths)
         persistence_scores.append(persistence)
