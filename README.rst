@@ -130,7 +130,7 @@ and considers up to 40 candidates per list. Cosine keeps 28 neighbors
 and considers up to 36 candidates per list for the same input size.
 
 On Euclidean inputs with at least 100,000 rows, 20–64 features and
-``5 <= min_samples <= 16``, automatic tuning revisits up to 10% of rows
+``5 <= min_samples <= 16``, automatic tuning revisits up to 2% of rows
 before computing the tree. The score favors unusually large core distances
 compared with nearby points, a gap just inside the core radius and little
 distance left to the end of the row. The search follows short paths
@@ -178,9 +178,10 @@ It checks connectivity and compares a random sample of neighborhoods
 against a full scan. To test a noisy 12-dimensional sheet folded into
 48 dimensions, use ``--dim 48 --kind manifold --intrinsic 12 --noise 0.01
 --seed 73``. Use ``--no-refine`` to time the same index without the extra
-search or ``--refine-fraction 0.02`` to revisit at most 2% of rows. The
-low-level ``boruvka_nndescent.nndescent_mst`` function accepts the same
-limit as ``refine_fraction``. Add ``--reference leaf`` to compare the full tree
+search or ``--refine-fraction 0.10`` to compare a larger budget with the
+2% default. The low-level ``boruvka_nndescent.nndescent_mst`` function
+accepts the same limit as ``refine_fraction``, from 0 to 0.10.
+Add ``--reference leaf`` to compare the full tree
 and reweight the selected edges with exact core distances. Use a fresh
 process per case for peak memory. Timing excludes JIT warmup, data
 generation and verification. For data of high intrinsic dimension, check

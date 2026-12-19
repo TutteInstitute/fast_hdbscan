@@ -332,7 +332,7 @@ def test_selective_refinement_reaches_missing_neighbor_through_incoming_arc():
     assert _refine_cores(x, ids, d, 5, fraction=0) == 0
     np.testing.assert_array_equal(old, d)
     assert _refine_cores(x, ids.copy(), d.copy(), 5, fraction=0.05) == 1
-    assert _refine_cores(x, ids, d, 5) == 2
+    assert _refine_cores(x, ids, d, 5, fraction=0.1) == 2
     np.testing.assert_array_equal(ids[0], [19, 1, 2, 3, 4])
     np.testing.assert_array_equal(d[0], [0.5, 10, 11, 12, 13])
     np.testing.assert_array_equal(old[1:-1], d[1:-1])
@@ -356,7 +356,8 @@ def test_refinement_is_bounded_and_uses_a_snapshot():
             numba.set_num_threads(nt)
             near, dist = ids.copy(), ds.copy()
             count = _refine_cores(x, near, dist, 9)
-            assert 0 < (dist[:, 8] < ds[:, 8]).sum() <= count <= len(x) // 10
+            assert count == 8  # Default budget of 2% on 400 rows
+            assert 0 < (dist[:, 8] < ds[:, 8]).sum() <= count
             assert (dist <= ds).all()
             assert (np.diff(dist, axis=1) >= 0).all()
             assert (near != np.arange(len(x))[:, None]).all()

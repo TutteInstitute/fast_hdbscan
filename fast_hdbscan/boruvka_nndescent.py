@@ -27,6 +27,8 @@ from .disjoint_set import ds_find, ds_rank_create, ds_union_by_rank
 from .nndescent import build_knn_graph
 from .variables import NUMBA_CACHE
 
+_DEFAULT_REFINE_FRACTION = 0.02
+
 
 @numba.njit(cache=NUMBA_CACHE)
 def _local_candidates(ids, distances, core, labels, cursor, n_components):
@@ -242,7 +244,7 @@ def _refine_rows(
     return new_ids, new_ds
 
 
-def _refine_cores(x, ids, distances, m, fraction=0.1):
+def _refine_cores(x, ids, distances, m, fraction=_DEFAULT_REFINE_FRACTION):
     """Revisit the riskiest Euclidean rows within a fixed row budget."""
     if fraction == 0:
         return 0
@@ -550,12 +552,20 @@ def _repair_rows(data, dist, ids, distances, cosine=False, rerank=False):
 
 
 def nndescent_mst(
-    data, min_samples, metric, metric_kwds, knn_k, random_state, *, refine_fraction=0.1
+    data,
+    min_samples,
+    metric,
+    metric_kwds,
+    knn_k,
+    random_state,
+    *,
+    refine_fraction=_DEFAULT_REFINE_FRACTION,
 ):
     """Build one index and return a finite tree in the original row order.
 
-    For experiments, lower refine_fraction to cap the fraction of rows
-    revisited on eligible inputs. Zero disables the walk on the same index.
+    On eligible inputs, refine_fraction caps the fraction of rows revisited
+    before computing core distances. It defaults to 2% and accepts values
+    from zero (disable refinement) through 10%.
     """
     if not 0 <= refine_fraction <= 0.1:
         raise ValueError("refine_fraction must be between 0 and 0.1.")

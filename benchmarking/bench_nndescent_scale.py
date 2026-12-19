@@ -103,8 +103,8 @@ def main():
     budget.add_argument(
         "--refine-fraction",
         type=float,
-        default=0.1,
-        help="Maximum fraction of rows to revisit, from 0 to 0.1",
+        default=backend._DEFAULT_REFINE_FRACTION,
+        help="Maximum fraction of rows to revisit, from 0 to 0.1 (default %(default)s)",
     )
     budget.add_argument(
         "--no-refine",
