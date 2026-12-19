@@ -8,7 +8,14 @@ from scipy.sparse import csr_matrix
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.kruskal import _kruskal_core
 from fast_hdbscan.numba_kdtree import build_kdtree
-from fast_hdbscan.wspd import _all_candidates, _closest, _memo_gfk, _prepare, _refine
+from fast_hdbscan.wspd import (
+    _all_candidates,
+    _closest,
+    _knn_bounds,
+    _memo_gfk,
+    _prepare,
+    _refine,
+)
 
 
 def _bottlenecks(matrix):
@@ -70,7 +77,7 @@ def test_reachability_cross_edge_can_skip_the_closest_euclidean_pair():
 @pytest.mark.parametrize("k", [1, 5, 15])
 def test_memo_gfk_matches_materialized_kruskal_across_buffer_boundaries(k):
     x = np.indices((8, 8)).reshape(2, -1).T.copy().astype(np.float32)
-    tree, _ = _prepare(x, k)
+    tree, ids = _prepare(x, k)
     edges = _all_candidates(tree)
     u, v, w = edges.T
     order = np.lexsort((v, u, w))
@@ -78,6 +85,9 @@ def test_memo_gfk_matches_materialized_kruskal_across_buffer_boundaries(k):
         w, u.astype(np.int32), v.astype(np.int32), order, len(x)
     )
     np.testing.assert_array_equal(_memo_gfk(tree), reference)
+    np.testing.assert_array_equal(
+        _memo_gfk(tree, neighbors=ids, block_size=3, cache_size=5), reference
+    )
     stats = []
     np.testing.assert_array_equal(_memo_gfk(tree, block_size=2, stats=stats), reference)
     assert len(stats) > len(set(row[0] for row in stats))
@@ -120,8 +130,40 @@ def test_cached_pairs_at_exact_band_boundary(monkeypatch):
     assert all(s.emitted == 0 for s in stats if s.high <= 2)
 
 
+def test_knn_bounds_are_strict_even_at_bucket_edges():
+    x = np.arange(16, dtype=np.float32)[:, None]
+    tree = _refine(build_kdtree(x), np.zeros(len(x), np.float32))
+    ids = (np.arange(len(x), dtype=np.int32) ^ 1)[:, None]
+    leaves = np.flatnonzero(tree.children < 0)
+    # Each suggested link has squared length one. At a threshold of one
+    # it must leave both endpoints separate, even with zero cores.
+    tight = _knn_bounds(tree, ids, 32.0)
+    assert len(np.unique(tight.labels[leaves])) == len(x)
+    loose = _knn_bounds(tree, ids, 64.0)
+    assert len(np.unique(loose.labels[leaves])) == len(x) // 2
+    assert np.max(loose.limits[leaves]) == 2
+
+
+def test_knn_subtree_bounds_certify_dense_paths():
+    x = np.random.default_rng(7).integers(-6, 7, (111, 3)).astype(np.float32)
+    tree, ids = _prepare(x, 5)
+    bounds = _knn_bounds(tree, ids, np.median(tree.core))
+    graph = np.maximum.outer(tree.core, tree.core)
+    graph = np.maximum(graph, ((x[:, None] - x[None, :]) ** 2).sum(axis=2))
+    paths = _bottlenecks(graph)
+    assert bounds.labels[0] == -1
+    assert np.any(bounds.labels[tree.roots] >= 0)
+    for node, root in enumerate(bounds.labels):
+        if root == -1:
+            assert np.isinf(bounds.limits[node])
+            continue
+        rows = tree.idx_array[tree.idx_start[node] : tree.idx_end[node]]
+        assert np.all(paths[rows[rows != root], root] < bounds.limits[node])
+
+
 def test_wspd_parallel_determinism():
-    x = np.random.default_rng(17).integers(-10, 11, (1153, 3)).astype(np.float32)
+    # Cross the public dispatch threshold and use many equal-weight links.
+    x = np.random.default_rng(17).integers(-10, 11, (4097, 3)).astype(np.float32)
     original = numba.get_num_threads()
     try:
         numba.set_num_threads(1)

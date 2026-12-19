@@ -208,6 +208,109 @@ def _components(tree, forest, labels):
             labels[node] = labels[left] if labels[left] == labels[left + 1] else -1
 
 
+# Fixed KD-order regions give workers disjoint forests. Ignoring cross-region
+# arcs or high-cost links can weaken the bounds, never exclude an MST edge.
+_REGIONS = 4
+_BUCKETS = 256
+_KNNBounds = namedtuple("_KNNBounds", "labels limits")
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _connect_region(
+    tree, neighbors, region, owner, ceiling, parent, size, height, link
+):
+    """Build a forest whose parent links have strictly bounded bottlenecks."""
+    start = region * len(parent) // _REGIONS
+    end = (region + 1) * len(parent) // _REGIONS
+    heads = np.full(_BUCKETS, -1, np.int32)
+    step = ceiling / _BUCKETS
+    for pos in range(start, end):
+        i = tree.idx_array[pos]
+        if tree.core[i] < ceiling:
+            bucket = min(_BUCKETS - 1, int(tree.core[i] / step))
+            link[i] = heads[bucket]
+            heads[bucket] = i
+
+    # At each union all paths in the two components are already lighter
+    # than limit. Thus limit also bounds a path between their roots. Keep
+    # parent links intact until we have recorded all the merge thresholds.
+    for bucket in range(_BUCKETS):
+        limit = np.float32((bucket + 1) * step)
+        i = heads[bucket]
+        while i >= 0:
+            x = i
+            while parent[x] != x:
+                x = parent[x]
+            for col in range(min(5, neighbors.shape[1])):
+                j = neighbors[i, col]
+                if tree.core[j] >= limit or owner[j] != region:
+                    continue
+                y = j
+                while parent[y] != y:
+                    y = parent[y]
+                if x == y:
+                    continue
+                # Recheck with _closest's accumulation order. Neither kNN
+                # rounding nor an equal-weight edge may certify a shortcut.
+                distance = np.float32(0)
+                for axis in range(tree.data.shape[1]):
+                    delta = tree.data[i, axis] - tree.data[j, axis]
+                    distance += delta * delta
+                if max(distance, tree.core[i]) >= limit:
+                    continue
+                if size[x] < size[y]:
+                    x, y = y, x
+                parent[y] = x
+                size[x] += size[y]
+                height[y] = limit
+            i = link[i]
+
+    # Compress paths only together with the maximum threshold along them.
+    for pos in range(start, end):
+        i = tree.idx_array[pos]
+        x = i
+        bound = height[i]
+        while parent[x] != x:
+            x = parent[x]
+            bound = max(bound, height[x])
+        parent[i] = x
+        height[i] = bound
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _knn_bounds(tree, neighbors, scale):
+    """Certify paths in the full graph without modifying Kruskal's forest."""
+    n = len(tree.data)
+    parent = np.arange(n, dtype=np.int32)
+    size = np.ones(n, np.int32)
+    height = np.zeros(n, np.float32)
+    link = np.empty(n, np.int32)
+    owner = np.empty(n, np.int32)
+    for region in range(_REGIONS):
+        for pos in range(region * n // _REGIONS, (region + 1) * n // _REGIONS):
+            owner[tree.idx_array[pos]] = region
+    # Limit the influence of sparse bridges on otherwise tight local bounds.
+    ceiling = min(8.0 * np.float64(scale), np.finfo(np.float32).max)
+    for region in numba.prange(_REGIONS):
+        _connect_region(
+            tree, neighbors, np.intp(region), owner, ceiling, parent, size, height, link
+        )
+
+    labels = np.empty(len(tree.children), np.int32)
+    limits = np.empty(len(tree.children), np.float32)
+    for node in range(len(labels) - 1, -1, -1):
+        a = tree.children[node]
+        if a < 0:
+            i = tree.idx_array[tree.idx_start[node]]
+            labels[node], limits[node] = parent[i], height[i]
+        elif labels[a] == labels[a + 1]:
+            labels[node] = labels[a]
+            limits[node] = max(limits[a], limits[a + 1])
+        else:
+            labels[node], limits[node] = -1, np.inf
+    return _KNNBounds(labels, limits)
+
+
 @numba.njit(cache=NUMBA_CACHE)
 def _walk(
     tree,
@@ -224,6 +327,7 @@ def _walk(
     size,
     cursor,
     saved,
+    bounds,
 ):
     """Resolve one weight band, resuming mid-tree if the edge buffer filled.
 
@@ -263,6 +367,15 @@ def _walk(
         if lower < high:
             gap = _box_gap(tree, a, b)
             lower = max(gap, lower)
+            # Every cross edge is at least lower. A strictly cheaper path
+            # in the complete graph also exists in the WSPD graph at that
+            # threshold. This excludes the pair even from future bands.
+            if (
+                bounds is not None
+                and lower >= max(bounds.limits[a], bounds.limits[b])
+                and bounds.labels[a] == bounds.labels[b]
+            ):
+                continue
             if lower < high:
                 if not _separated(tree, a, b, gap, lower):
                     top = _split(tree, a, b, stack, top)
@@ -316,6 +429,7 @@ def _collect(
     sizes,
     cursors,
     saved,
+    bounds,
 ):
     counts = np.empty(len(stacks), np.intp)
     for t in numba.prange(len(stacks)):
@@ -334,6 +448,7 @@ def _collect(
             sizes[t],
             cursors[t],
             saved[t],
+            bounds,
         )
     return counts
 
@@ -381,6 +496,7 @@ def _all_candidates(tree):
         -1,
         0,
         0,
+        None,
     )
     return edges[:count]
 
@@ -412,7 +528,7 @@ def _weight_limits(tree):
     yield np.float32(np.inf)
 
 
-def _memo_gfk(tree, *, block_size=None, cache_size=None, stats=None):
+def _memo_gfk(tree, *, neighbors=None, block_size=None, cache_size=None, stats=None):
     """Kruskal over disjoint weight bands with bounded per-task frontiers."""
     n = len(tree.data)
     forest = ds_rank_create(n)
@@ -441,7 +557,19 @@ def _memo_gfk(tree, *, block_size=None, cache_size=None, stats=None):
     sizes = np.full(tasks, -1, np.intp)
     count = 0
     low = np.float32(0)
-    for band, high in enumerate(_weight_limits(tree)):
+    limits = list(_weight_limits(tree))
+    bounds = None
+    if neighbors is not None and np.isfinite(limits[0]):
+        bounds = _knn_bounds(tree, neighbors, limits[0])
+        # With the local paths certified, broader bands amortize traversal
+        # and component snapshots without flooding the candidate buffers.
+        limits = [
+            np.float32(2.0 * float(h))
+            for h in limits
+            if 2.0 * float(h) < float(tree.diameter[0])
+        ]
+        limits.append(np.float32(np.inf))
+    for band, high in enumerate(limits):
         cursors = np.where(sizes < 0, np.arange(tasks, dtype=np.intp), 0)
         ends = np.where(sizes < 0, len(tree.roots), sizes)
         tops = np.zeros(tasks, np.intp)
@@ -462,6 +590,7 @@ def _memo_gfk(tree, *, block_size=None, cache_size=None, stats=None):
                 sizes,
                 cursors,
                 saved,
+                bounds,
             )
             parts = [pending] + [
                 buffers[t, :size] for t, size in enumerate(counts) if size
@@ -528,6 +657,12 @@ def wspd_mst(data, min_samples):
     if min_samples >= len(data):
         raise ValueError("algorithm='wspd' requires min_samples < n_samples.")
     tree, neighbors = _prepare(data, min_samples)
-    edges = _memo_gfk(tree)
+    # The cheaper pair searches in 2D need a larger input to amortize
+    # construction of the extra forest. These cutoffs only affect speed.
+    n, dim = data.shape
+    use_bounds = (dim == 2 and n >= 32768 and min_samples >= 5) or (
+        3 <= dim <= 5 and n >= 4096 and min_samples >= 3
+    )
+    edges = _memo_gfk(tree, neighbors=neighbors if use_bounds else None)
     np.sqrt(edges[:, 2], out=edges[:, 2])
     return edges, neighbors, np.sqrt(tree.core)

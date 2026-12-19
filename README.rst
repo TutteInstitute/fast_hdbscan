@@ -99,6 +99,18 @@ count preserves the result. The queues and candidate buffers use linear
 space in the number of points, but the work can be quadratic and grows
 quickly with dimension. Equal weights can lead to different trees and
 cluster assignments across backends.
+
+MemoGFK can also use up to five neighbors per point to bound
+connectivity within each weight range. In 3D through 5D it does
+this for at least 4,096 points with ``min_samples >= 3``. In 2D the
+pair searches are cheaper, so the cutoffs are 32,768 points and
+``min_samples >= 5``.
+It builds a separate forest in four fixed spatial regions. When all
+points in two subtrees are already connected by paths strictly lighter
+than any edge between them, the search skips that pair. Equal-weight
+candidates still go through the usual tie handling. These bounds leave
+the exact core distances and the returned neighbor lists unchanged.
+
 Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
 ``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
 Euclidean distances directly.
