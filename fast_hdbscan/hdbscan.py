@@ -561,8 +561,8 @@ def compute_minimum_spanning_tree(
         - 'boruvka' (default) : point queries for Euclidean KD-trees,
           Borůvka on CoreGraph for precomputed graphs, and Kruskal for
           PyNNDescent-backed metrics.
-        - 'boruvka_nndescent' : experimental approximate Borůvka on a
-          PyNNDescent index. Requires dense, unweighted feature data and
+        - 'boruvka_nndescent' : approximate Borůvka on a PyNNDescent
+          index. Requires dense, unweighted feature data and
           min_samples < n_samples. Searches beyond the stored neighbors.
         - 'boruvka_sesqui' : experimental exact leaf-query Borůvka for dense
           Euclidean data. Uses the KD-tree even above 30 dimensions.

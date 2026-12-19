@@ -85,15 +85,24 @@ This applies to dense, unweighted Euclidean data with at least 100,000
 rows, 6–30 columns, ``5 <= min_samples <= 16``, no custom metric
 arguments and ``knn_k=None``.
 
-The selector builds a small KD-tree on 8,192 sampled rows and counts
-distance evaluations for up to 1,024 separate nearest-neighbor queries.
-It chooses approximate Borůvka only when both calibrated cutoffs favor
-it and PyNNDescent 0.8 or newer is available. Otherwise it keeps the
-exact leaf traversal. The probe uses a fixed seed. Set
-``reproducible=True`` to fix the seed of the approximate index as well.
-The cutoffs estimate runtime and cannot guarantee a speedup or exact
-clustering. To inspect the probe alone from a checkout, run
-``python -m benchmarking.mst_probe features.npy``.
+The selector samples 9,216 rows uniformly without replacement. It builds
+a KD-tree on 8,192 of them with ``leaf_size=4`` and uses the remaining
+1,024 as queries. Holding these rows out prevents trivial self-matches.
+The probe counts how many point distances the tree evaluates to find
+each query's nearest neighbor.
+
+The probe starts with up to 256 queries and stops early if the remaining
+queries cannot change the decision. It compares the average number of
+distance evaluations per query with two cutoffs, 120 and 210. If the
+initial score is within 20% of a cutoff, the probe uses all 1,024 queries
+for that check. It selects approximate Borůvka only when both averages
+exceed their respective cutoffs and PyNNDescent 0.8 or newer is available.
+Otherwise it keeps the exact leaf traversal.
+
+The probe uses a fixed seed. Set ``reproducible=True`` to fix the seed of
+the approximate index as well. The cutoffs estimate runtime and cannot
+guarantee a speedup or exact clustering. To inspect the probe alone, run
+``python -m benchmarking.mst_probe features.npy`` from a checkout.
 
 Above 30 dimensions, ``"auto"`` and ``"boruvka"`` keep the existing
 PyNNDescent graph path for unweighted data and exact point queries
@@ -153,8 +162,9 @@ Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
 ``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
 Euclidean distances directly.
 
-For high-dimensional vectors and other distance metrics, try the
-experimental ``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN.
+For high-dimensional vectors and other distance metrics, use
+``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN to select
+approximate Borůvka directly.
 Install ``fast_hdbscan[nndescent]`` and supply dense, unweighted features
 with a finite, symmetric distance and ``1 <= min_samples < n_samples``.
 

@@ -1,4 +1,4 @@
-"""Connectivity, MRD weights and cut searches on the experimental ANN path."""
+"""Connectivity, MRD weights and cut searches for PyNNDescent Borůvka."""
 
 from types import SimpleNamespace
 

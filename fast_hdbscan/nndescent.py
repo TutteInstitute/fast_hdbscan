@@ -1,8 +1,8 @@
 """
 PyNNDescent-based approximate nearest neighbor support for fast_hdbscan.
 
-The shared graph builder supports the Kruskal path and the experimental
-Boruvka search in boruvka_nndescent. PyNNDescent is an optional dependency.
+The shared graph builder supports Kruskal and the approximate Borůvka
+search in boruvka_nndescent. PyNNDescent is an optional dependency.
 
 Rich Hakim & Leland McInnes 2026_03_06.
 """
