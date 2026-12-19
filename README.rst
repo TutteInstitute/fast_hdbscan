@@ -60,11 +60,13 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
 
 For dense Euclidean data, you can try the experimental leaf-query MST backend
 with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesqui")``.
-In up to five dimensions it batches points in KD-tree leaves that belong to
-a single component and finds one outgoing edge per batch. Late in the
-search, mixed leaves can supply distance bounds for both ends of an edge
-before workers search the remaining leaves. In higher dimensions points
-share a traversal and keep individual search radii.
+In up to five dimensions the initial neighbor search usually starts in
+each point's own KD-tree leaf. When ties could change the neighbor order,
+it starts at the root. During MST construction it batches points in leaves
+that belong to a single component and finds one outgoing edge per batch.
+Late in the search, mixed leaves can supply distance bounds for both ends
+of an edge before workers search the remaining leaves. In higher dimensions
+points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
 The default remains ``algorithm="boruvka"``.
 

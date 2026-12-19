@@ -174,9 +174,17 @@ def main():
                 if args.knn:
                     leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
                     tree = build_kdtree(x, leaf_size=leaf_size)
+                    leaf_query = args.algorithm == "boruvka_sesqui" and hasattr(
+                        boruvka, "_leaf_self_query"
+                    )
                     if hasattr(boruvka, "_query_neighbors"):
                         width = min(args.n, boruvka._query_width(k, dim))
-                        calls["knn"] = lambda: boruvka._query_neighbors(tree, width)
+                        if leaf_query:
+                            calls["knn"] = lambda: boruvka._query_neighbors(
+                                tree, width, True
+                            )
+                        else:
+                            calls["knn"] = lambda: boruvka._query_neighbors(tree, width)
                     else:
                         width = k + 1
                         calls["knn"] = lambda: parallel_tree_query(
@@ -199,7 +207,9 @@ def main():
                 )
                 if args.knn:
                     row["retained_neighbors"] = width - 1
-                    if hasattr(boruvka, "_self_query_mode"):
+                    if leaf_query and dim <= 5 and width <= boruvka._SELF_QUERY_WIDTH:
+                        row["knn_algorithm"] = "leaf_kd_tree"
+                    elif hasattr(boruvka, "_self_query_mode"):
                         mode = boruvka._self_query_mode(tree, width)
                         row["knn_algorithm"] = {
                             boruvka._PACKED_QUERY: "kd_tree",

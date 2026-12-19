@@ -6,13 +6,40 @@ from scipy.sparse import csr_matrix
 from sklearn.datasets import make_blobs
 
 from fast_hdbscan import HDBSCAN, PLSCAN, approximate_predict, fast_hdbscan
-from fast_hdbscan.boruvka import _search_batches
-from fast_hdbscan.boruvka_sesqui import _node_min_cores, _search_leaves
+from fast_hdbscan.boruvka import _query_neighbors, _search_batches
+from fast_hdbscan.boruvka_sesqui import _node_min_cores, _query_start, _search_leaves
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
 
 
 ALGORITHM = "boruvka_sesqui"
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("leaf_size,width", [(3, 2), (10, 10), (20, 31), (7, 65)])
+def test_leaf_self_query_matches_root_order(dim, leaf_size, width):
+    rng = np.random.default_rng(83)
+    for points in (rng.normal(size=(1025, dim)), rng.integers(0, 5, (513, dim))):
+        tree = build_kdtree(points.astype(np.float32), leaf_size=leaf_size)
+        expected = _query_neighbors(tree, width)
+        actual = _query_neighbors(tree, width, True)
+        for result, reference in zip(actual, expected):
+            np.testing.assert_array_equal(result, reference)
+
+
+def test_leaf_start_preserves_ties_across_ancestors():
+    # Even a leaf that is itself a left child can have a right ancestor.
+    # On coincident points the first neighbors all come from the far left.
+    x = np.zeros((128, 2), np.float32)
+    tree = build_kdtree(x, leaf_size=5)
+    first = len(tree.is_leaf) // 2
+    assert _query_start(tree, first) == first
+    assert _query_start(tree, first + 2) == 0
+    _, ids = _query_neighbors(tree, 6, True)
+    np.testing.assert_array_equal(ids, np.broadcast_to(tree.idx_array[:6], ids.shape))
+    x[:, 0] = np.arange(len(x))
+    tree = build_kdtree(x, leaf_size=5)
+    assert _query_start(tree, first + 2) == first + 2
 
 
 def test_mixed_leaf_bounds_and_cached_targets():

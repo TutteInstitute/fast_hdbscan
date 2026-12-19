@@ -5,7 +5,12 @@ from collections import namedtuple
 import numba
 import numpy as np
 
-from .boruvka_sesqui import _node_min_cores, _query_batch, _search_leaves
+from .boruvka_sesqui import (
+    _leaf_self_query,
+    _node_min_cores,
+    _query_batch,
+    _search_leaves,
+)
 from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
@@ -676,9 +681,11 @@ def _query_width(k, dim):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _query_neighbors(tree, k):
+def _query_neighbors(tree, k, leaf_queries=False):
     if k > _SELF_QUERY_WIDTH:
         return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+    if leaf_queries and tree.data.shape[1] <= 5:
+        return _leaf_self_query(tree, k)
     mode = _self_query_mode(tree, k)
     if mode != _PACKED_QUERY:
         return _blocked_self_query(tree, k, mode == _PRUNED_QUERY)
@@ -698,7 +705,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     else:
         k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
 
-    distances, neighbors = _query_neighbors(tree, k)
+    distances, neighbors = _query_neighbors(tree, k, leaf_queries)
     # A self-query need not return its own ID first (or at all) among
     # zero-distance ties. Reserve column zero for it before slicing it away.
     for i in range(n):

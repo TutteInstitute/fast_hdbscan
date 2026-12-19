@@ -577,16 +577,34 @@ _STACK_SIZE = 32
 _SELF_QUERY_WIDTH = 65
 
 
+@numba.njit(inline="always")
+def _short_box_distance(lo, hi, point, dim):
+    distance = np.float32(0)
+    for axis in range(dim):
+        gap = max(np.float32(0), lo[axis] - point[axis], point[axis] - hi[axis])
+        distance += gap * gap
+    return distance
+
+
+@numba.njit(inline="always")
+def _node_distance(tree, node, point, leaf_query):
+    lo = tree.node_bounds[0, node]
+    hi = tree.node_bounds[1, node]
+    # Match the constant-width distance loops in the packed leaf scan.
+    if leaf_query:
+        if point.size == 2:
+            return _short_box_distance(lo, hi, point, 2)
+        if point.size == 3:
+            return _short_box_distance(lo, hi, point, 3)
+    return point_to_node_lower_bound_rdist(lo, hi, point)
+
+
 @numba.njit(inline="always", cache=NUMBA_CACHE)
-def _descend(tree, node, point, limit, stack, bounds, size):
+def _descend(tree, node, point, limit, stack, bounds, size, leaf_query=False):
     left = 2 * node + 1
     right = left + 1
-    dl = point_to_node_lower_bound_rdist(
-        tree.node_bounds[0, left], tree.node_bounds[1, left], point
-    )
-    dr = point_to_node_lower_bound_rdist(
-        tree.node_bounds[0, right], tree.node_bounds[1, right], point
-    )
+    dl = _node_distance(tree, left, point, leaf_query)
+    dr = _node_distance(tree, right, point, leaf_query)
     if dl > dr:
         left, right = right, left
         dl, dr = dr, dl
@@ -623,7 +641,7 @@ def _leaf_distances(data, point, start, end, scratch, dim):
 
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
 def _query_point(
-    tree, point, distances, indices, stack, bounds, packed=None, scratch=None
+    tree, point, distances, indices, stack, bounds, packed=None, scratch=None, home=None
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
@@ -632,7 +650,8 @@ def _query_point(
     limit = distances[worst]
     visited = 0
     size = 0
-    node = 0
+    ancestor = 0 if home is None else home
+    node = ancestor
     while True:
         if tree.is_leaf[node]:
             start = tree.idx_start[node]
@@ -665,7 +684,9 @@ def _query_point(
                             simple_heap_push(distances, indices, d, j)
                         limit = distances[worst]
         else:
-            node, size = _descend(tree, node, point, limit, stack, bounds, size)
+            node, size = _descend(
+                tree, node, point, limit, stack, bounds, size, home is not None
+            )
             if node >= 0:
                 continue
         while size:
@@ -674,7 +695,38 @@ def _query_point(
                 node = stack[size]
                 break
         else:
-            return visited
+            # The containing branch is already exhausted. Climb until a
+            # sibling can improve the current radius, then descend normally.
+            while ancestor:
+                sibling = ancestor - 1 if ancestor % 2 == 0 else ancestor + 1
+                ancestor = (ancestor - 1) // 2
+                if _node_distance(tree, sibling, point, True) < limit:
+                    node = sibling
+                    break
+            else:
+                return visited
+
+
+@numba.njit(inline="always")
+def _packed_row(tree, packed, pos, distances, indices, stack, bounds, scratch, home):
+    row = tree.idx_array[pos]
+    distances[row, :] = np.inf
+    indices[row, :] = -1
+    _query_point(
+        tree,
+        packed[pos],
+        distances[row],
+        indices[row],
+        stack,
+        bounds,
+        packed,
+        scratch,
+        home,
+    )
+    for col in range(indices.shape[1]):
+        idx = indices[row, col]
+        if idx >= 0:
+            indices[row, col] = tree.idx_array[idx]
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -694,23 +746,9 @@ def _packed_self_query(tree, k):
         bounds = np.empty(_STACK_SIZE, np.float32)
         scratch = np.empty(max_size, np.float32)
         for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
-            row = tree.idx_array[pos]
-            distances[row, :] = np.inf
-            indices[row, :] = -1
-            _query_point(
-                tree,
-                packed[pos],
-                distances[row],
-                indices[row],
-                stack,
-                bounds,
-                packed,
-                scratch,
+            _packed_row(
+                tree, packed, pos, distances, indices, stack, bounds, scratch, None
             )
-            for col in range(k):
-                idx = indices[row, col]
-                if idx >= 0:
-                    indices[row, col] = tree.idx_array[idx]
     return distances, indices
 
 

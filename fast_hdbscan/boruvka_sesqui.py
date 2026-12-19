@@ -2,8 +2,15 @@
 
 import numba
 import numpy as np
+from llvmlite import ir
+from numba.extending import intrinsic
 
-from .numba_kdtree import _STACK_SIZE, point_to_node_lower_bound_rdist, rdist
+from .numba_kdtree import (
+    _STACK_SIZE,
+    _packed_row,
+    point_to_node_lower_bound_rdist,
+    rdist,
+)
 from .variables import NUMBA_CACHE
 
 
@@ -35,6 +42,68 @@ def _box_gap(bounds, a, b):
         )
         result += gap * gap
     return result
+
+
+@intrinsic
+def _prefetch_write(typingctx, array, offset):
+    """Hint that a flat offset in a contiguous output will be written soon."""
+
+    def codegen(context, builder, sig, args):
+        values = context.make_array(sig.args[0])(context, builder, args[0])
+        address = builder.gep(values.data, [args[1]])
+        i32 = ir.IntType(32)
+        ptr = ir.IntType(8).as_pointer()
+        typ = ir.FunctionType(ir.VoidType(), [ptr, i32, i32, i32])
+        fn = builder.module.declare_intrinsic("llvm.prefetch", [ptr], fnty=typ)
+        # Write, high temporal locality, data cache.
+        builder.call(fn, [builder.bitcast(address, ptr), i32(1), i32(3), i32(1)])
+        return context.get_dummy_value()
+
+    return numba.types.void(array, offset), codegen
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_start(tree, leaf):
+    # A root-down search visits the containing child first, except that
+    # equal distances favor the left child. Keep that order for the entire
+    # leaf if any point could tie with a left sibling on the path.
+    node = leaf
+    while node:
+        if node % 2 == 0 and _box_gap(tree.node_bounds, leaf, node - 1) == 0:
+            return 0
+        node = (node - 1) // 2
+    return leaf
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _leaf_self_query(tree, k):
+    """Share the initial descent across a leaf of low-dimensional queries."""
+    packed = tree.data[tree.idx_array]
+    n = len(packed)
+    distances = np.empty((n, k), np.float32)
+    indices = np.empty((n, k), np.int32)
+    first_leaf = len(tree.is_leaf) // 2
+    max_size = 0
+    for leaf in range(first_leaf, len(tree.is_leaf)):
+        max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
+    block = 8
+    for chunk in numba.prange((len(tree.is_leaf) - first_leaf + block - 1) // block):
+        first = first_leaf + chunk * block
+        stack = np.empty(_STACK_SIZE, np.int32)
+        bounds = np.empty(_STACK_SIZE, np.float32)
+        scratch = np.empty(max_size, np.float32)
+        for leaf in range(first, min(first + block, len(tree.is_leaf))):
+            home = _query_start(tree, leaf)
+            for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
+                # Coordinates are sequential, but result rows are scattered.
+                if pos + 4 < n:
+                    offset = tree.idx_array[pos + 4] * k
+                    _prefetch_write(distances, offset)
+                    _prefetch_write(indices, offset)
+                _packed_row(
+                    tree, packed, pos, distances, indices, stack, bounds, scratch, home
+                )
+    return distances, indices
 
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)
