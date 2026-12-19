@@ -242,10 +242,12 @@ def _refine_rows(
     return new_ids, new_ds
 
 
-def _refine_cores(x, ids, distances, m):
-    """Revisit at most the riskiest tenth of the Euclidean index."""
+def _refine_cores(x, ids, distances, m, fraction=0.1):
+    """Revisit the riskiest Euclidean rows within a fixed row budget."""
+    if fraction == 0:
+        return 0
     scores = _core_risk(ids, distances, m)
-    rank = len(ids) - len(ids) // 10 - 1
+    rank = len(ids) - int(len(ids) * fraction) - 1
     cutoff = max(1.10, np.partition(scores, rank)[rank])
     rows = np.flatnonzero(scores > cutoff)
     # Do not transpose the entire graph for a handful of queries.
@@ -547,8 +549,16 @@ def _repair_rows(data, dist, ids, distances, cosine=False, rerank=False):
                 distances[i] = distances[i, order]
 
 
-def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
-    """Build one index and return a finite tree in the original row order."""
+def nndescent_mst(
+    data, min_samples, metric, metric_kwds, knn_k, random_state, *, refine_fraction=0.1
+):
+    """Build one index and return a finite tree in the original row order.
+
+    For experiments, lower refine_fraction to cap the fraction of rows
+    revisited on eligible inputs. Zero disables the walk on the same index.
+    """
+    if not 0 <= refine_fraction <= 0.1:
+        raise ValueError("refine_fraction must be between 0 and 0.1.")
     n = len(data)
     if not isinstance(min_samples, numbers.Integral) or min_samples < 1:
         raise ValueError("min_samples must be a positive integer.")
@@ -597,7 +607,7 @@ def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
         and 20 <= data.shape[1] <= 64
         and 5 <= min_samples <= 16
     ):
-        _refine_cores(index._raw_data, ids, distances, min_samples)
+        _refine_cores(index._raw_data, ids, distances, min_samples, refine_fraction)
     core = (
         np.zeros(n)
         if min_samples == 1

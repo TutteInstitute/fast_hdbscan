@@ -178,7 +178,9 @@ It checks connectivity and compares a random sample of neighborhoods
 against a full scan. To test a noisy 12-dimensional sheet folded into
 48 dimensions, use ``--dim 48 --kind manifold --intrinsic 12 --noise 0.01
 --seed 73``. Use ``--no-refine`` to time the same index without the extra
-search. Add ``--reference leaf`` to compare the full tree
+search or ``--refine-fraction 0.02`` to revisit at most 2% of rows. The
+low-level ``boruvka_nndescent.nndescent_mst`` function accepts the same
+limit as ``refine_fraction``. Add ``--reference leaf`` to compare the full tree
 and reweight the selected edges with exact core distances. Use a fresh
 process per case for peak memory. Timing excludes JIT warmup, data
 generation and verification. For data of high intrinsic dimension, check

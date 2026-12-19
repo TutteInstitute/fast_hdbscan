@@ -99,9 +99,18 @@ def main():
         default=0.0,
         help="Ambient noise standard deviation for manifold",
     )
-    parser.add_argument(
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument(
+        "--refine-fraction",
+        type=float,
+        default=0.1,
+        help="Maximum fraction of rows to revisit, from 0 to 0.1",
+    )
+    budget.add_argument(
         "--no-refine",
-        action="store_true",
+        dest="refine_fraction",
+        action="store_const",
+        const=0.0,
         help="Disable selective core refinement only",
     )
     parser.add_argument("--threads", type=int, default=4)
@@ -114,6 +123,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.min_samples < args.n or args.repeats < 1 or args.sample < 0:
         parser.error("require 1 <= min-samples < n, repeats >= 1 and sample >= 0")
+    if not 0 <= args.refine_fraction <= 0.1:
+        parser.error("require 0 <= refine-fraction <= 0.1")
     numba.set_num_threads(args.threads)
 
     def mst(x):
@@ -132,7 +143,7 @@ def main():
     else:
         x = dataset(args.kind, args.n, args.dim, args.seed)
     if (
-        not args.no_refine
+        args.refine_fraction > 0
         and args.n >= 100_000
         and 20 <= args.dim <= 64
         and 5 <= args.min_samples <= 16
@@ -148,11 +159,11 @@ def main():
     original = backend._boruvka
     row = dict(vars(args), pynndescent=pynndescent.__version__)
 
-    def timed_refine(*params):
-        if args.no_refine:
+    def timed_refine(x, ids, distances, m, fraction):
+        if args.refine_fraction == 0:
             return 0
         start = perf_counter()
-        row["refined_rows"] = refine(*params)
+        row["refined_rows"] = refine(x, ids, distances, m, args.refine_fraction)
         row["refine_s"] = perf_counter() - start
         return row["refined_rows"]
 

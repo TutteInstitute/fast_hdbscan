@@ -329,6 +329,9 @@ def test_selective_refinement_reaches_missing_neighbor_through_incoming_arc():
     ids[-1] = np.arange(6, 11)
     d = np.take_along_axis(matrix, ids, axis=1).astype(np.float32)
     old = d.copy()
+    assert _refine_cores(x, ids, d, 5, fraction=0) == 0
+    np.testing.assert_array_equal(old, d)
+    assert _refine_cores(x, ids.copy(), d.copy(), 5, fraction=0.05) == 1
     assert _refine_cores(x, ids, d, 5) == 2
     np.testing.assert_array_equal(ids[0], [19, 1, 2, 3, 4])
     np.testing.assert_array_equal(d[0], [0.5, 10, 11, 12, 13])
