@@ -14,7 +14,7 @@ from .cluster_trees import (
 from .numba_kdtree import build_kdtree
 from .boruvka import parallel_boruvka
 
-from typing import NewType, List, Tuple, Dict, Optional
+from typing import NewType, List, Tuple, Dict
 
 from .variables import NUMBA_CACHE
 
@@ -86,14 +86,18 @@ def _leaf_counts(linkage):
     return counts
 
 
-@numba.njit(cache=NUMBA_CACHE)
 def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples):
+    # Only the histogram and array passes need JIT compilation. Dispatch
+    # them just as in the default fit so both paths share the same kernels.
+    approx_n_clusters = int(approx_n_clusters)
     lower = 2
     upper = n_samples // 2
     if upper < lower:
         # Size one has different singleton handling.
-        lower_count = len(extract_leaves(condense_tree(uncondensed_tree, lower)))
-        upper_count = len(extract_leaves(condense_tree(uncondensed_tree, upper)))
+        lower_tree = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
+        upper_tree = condense_tree(uncondensed_tree, upper, lambda_method="hdbscan")
+        lower_count = len(extract_leaves(lower_tree))
+        upper_count = len(extract_leaves(upper_tree))
     else:
         counts = _leaf_counts(uncondensed_tree)
         while upper - lower > 1:
@@ -102,24 +106,27 @@ def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples
                 upper = mid
             else:
                 lower = mid
-        lower_count = counts[lower]
-        upper_count = counts[upper]
+        lower_count = int(counts[lower])
+        upper_count = int(counts[upper])
 
     # Keep the original tie break: more non-noise points wins, then the
     # larger size. Only the final one or two candidates need point labels.
     lower_error = abs(lower_count - approx_n_clusters)
     upper_error = abs(upper_count - approx_n_clusters)
     size = lower if lower_error < upper_error else upper
-    tree = condense_tree(uncondensed_tree, size)
+    tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan")
     leaves = extract_leaves(tree)
     labels = get_cluster_label_vector(tree, leaves, 0.0, n_samples)
     if lower_error == upper_error and lower != upper:
-        other = condense_tree(uncondensed_tree, lower)
+        other = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
         other_leaves = extract_leaves(other)
         other_labels = get_cluster_label_vector(other, other_leaves, 0.0, n_samples)
-        if np.sum(other_labels >= 0) > np.sum(labels >= 0):
+        if np.count_nonzero(other_labels >= 0) > np.count_nonzero(labels >= 0):
             tree, leaves, labels = other, other_leaves, other_labels
-    return leaves, labels, get_point_membership_strength_vector(tree, leaves, labels)
+    strengths = get_point_membership_strength_vector(
+        tree, leaves, labels, cluster_deaths(tree)
+    )
+    return leaves, labels, strengths
 
 
 def binary_search_for_n_clusters(
@@ -187,10 +194,15 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size):
     return size_births, size_deaths, parents, lambda_deaths
 
 
-@numba.njit(cache=NUMBA_CACHE)
 def compute_total_persistence(births, deaths, lambda_deaths):
-    # Active at sizes in [birth, death). Keep accumulation in cluster order.
+    # Use NumPy's existing sort instead of compiling a separate unique kernel.
     sizes = np.unique(births)
+    return sizes, _sum_persistence(births, deaths, lambda_deaths, sizes)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _sum_persistence(births, deaths, lambda_deaths, sizes):
+    # Active at sizes in [birth, death). Keep accumulation in cluster order.
     total_persistence = np.zeros(sizes.shape[0], dtype=np.float32)
 
     for i in range(1, len(births)):
@@ -209,10 +221,9 @@ def compute_total_persistence(births, deaths, lambda_deaths):
             total_persistence[k] += value
             k += 1
 
-    return sizes, total_persistence
+    return total_persistence
 
 
-@numba.njit(cache=NUMBA_CACHE)
 def extract_clusters_by_id(condensed_tree, selected_ids, deaths=None):
     labels = get_cluster_label_vector(
         condensed_tree,
@@ -440,60 +451,47 @@ def build_cluster_layers(
     )
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _layer_order(labels):
+    # Keep the Numba argsort tie order in both serial and parallel fits.
+    return np.argsort(labels)
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
-def _order_layers(labels, start, orders):
+def _order_layers(orders):
     for i in numba.prange(len(orders)):
-        if start + i < len(labels):
-            order = np.argsort(labels[start + i])
-            for j in range(len(order)):
-                orders[i, j] = order[j]
+        order = _layer_order(orders[i])
+        for j in range(len(order)):
+            orders[i, j] = order[j]
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _build_cluster_tree(labels, batch_size=0) -> List[Tuple[int, int, int, int]]:
-    mapping = [(-1, -1, -1, -1) for _ in range(0)]
-    n_layers = len(labels)
-    remaining = np.empty(n_layers, dtype=np.intp)
-    for layer in range(n_layers):
-        remaining[layer] = labels[layer].max() + 1
-    found = [np.zeros(count, dtype=np.bool_) for count in remaining]
+def _layer_children(upper, lower, order, seen, remaining):
+    # The first overlapping parent in the nearest coarser layer wins.
+    pairs = []
+    for point in order:
+        child = lower[point]
+        if child >= 0 and not seen[child]:
+            pairs.append((upper[point], child))
+            seen[child] = True
+            if len(pairs) == remaining:
+                break
+    return pairs
 
-    orders = np.empty((batch_size, len(labels[0])), dtype=np.intp)
-    for upper in range(1, n_layers):
-        # A child attaches to the first overlapping parent in the nearest
-        # coarser layer. Reuse the exact argsort order for all lower layers
-        # so children within each parent retain their original ordering.
-        upper_labels = labels[upper]
-        if batch_size:
-            slot = (upper - 1) % batch_size
-            if slot == 0:
-                _order_layers(labels, upper, orders)
-            order = orders[slot]
-        else:
-            order = np.argsort(upper_labels)
-        start = 0
-        while start < len(order) and upper_labels[order[start]] < 0:
-            start += 1
-        for lower in range(upper - 1, -1, -1):
-            if remaining[lower] == 0:
-                continue
-            lower_labels = labels[lower]
-            seen = found[lower]
-            for i in range(start, len(order)):
-                point = order[i]
-                child = lower_labels[point]
-                if child >= 0 and not seen[child]:
-                    mapping.append((upper, upper_labels[point], lower, child))
-                    seen[child] = True
-                    remaining[lower] -= 1
-                    if remaining[lower] == 0:
-                        break
 
-    for lower in range(n_layers - 1, -1, -1):
-        for child in range(len(found[lower])):
-            if not found[lower][child]:
-                mapping.append((n_layers, 0, lower, child))
-    return mapping
+def _layer_orders(labels):
+    if len(labels) < 3 or len(labels[0]) < 10000 or numba.get_num_threads() == 1:
+        for layer in labels[1:]:
+            yield _layer_order(layer)
+        return
+
+    # Use the batch copy as the output buffer. Keeping lists on the Python
+    # side avoids compiling typed-list constructors in every new process.
+    batch = min(numba.get_num_threads(), 4)
+    for start in range(1, len(labels), batch):
+        orders = np.array(labels[start : start + batch], dtype=np.intp)
+        _order_layers(orders)
+        yield from orders
 
 
 def build_layer_cluster_tree(
@@ -513,18 +511,30 @@ def build_layer_cluster_tree(
         A dictionary where the keys are tuples representing the parent cluster (layer, cluster index)
         and the values are lists of tuples representing the child clusters (layer, cluster index).
     """
+    if len(labels) == 0 or any(len(layer) != len(labels[0]) for layer in labels):
+        raise ValueError("Expected one or more label arrays of equal length")
+
     result: ClusterTree = {}
-    # Sort independent layers in small batches. Pass references rather
-    # than stacking a second copy of the point labels alongside the orders.
-    if len(labels) >= 3 and len(labels[0]) >= 10000 and numba.get_num_threads() > 1:
-        batch = min(len(labels) - 1, numba.get_num_threads(), 4)
-        raw_mapping = _build_cluster_tree(numba.typed.List(labels), batch)
-    else:
-        raw_mapping = _build_cluster_tree(np.vstack(labels))
-    for parent_layer, parent_cluster, child_layer, child_cluster in raw_mapping:
-        parent_name = (parent_layer, parent_cluster)
-        if parent_name in result:
-            result[parent_name].append((child_layer, child_cluster))
-        else:
-            result[parent_name] = [(child_layer, child_cluster)]
+    remaining = [int(layer.max()) + 1 for layer in labels]
+    found = [np.zeros(count, dtype=np.bool_) for count in remaining]
+    for upper, order in enumerate(_layer_orders(labels), start=1):
+        # Skip the sorted noise prefix once for all finer layers.
+        start = np.searchsorted(labels[upper], 0, sorter=order)
+        order = order[start:]
+        for lower in range(upper - 1, -1, -1):
+            if remaining[lower] == 0:
+                continue
+            pairs = _layer_children(
+                labels[upper], labels[lower], order, found[lower], remaining[lower]
+            )
+            remaining[lower] -= len(pairs)
+            for parent, child in pairs:
+                result.setdefault((upper, parent), []).append((lower, child))
+
+    root = (len(labels), 0)
+    for lower in range(len(labels) - 1, -1, -1):
+        if remaining[lower]:
+            result.setdefault(root, []).extend(
+                (lower, int(child)) for child in np.flatnonzero(~found[lower])
+            )
     return result

@@ -15,6 +15,7 @@ from fast_hdbscan.cluster_trees import (
     mst_to_linkage_tree_w_sample_weights,
 )
 from fast_hdbscan.layer_clusters import (
+    _binary_search_for_n_clusters,
     _leaf_counts,
     build_layer_cluster_tree,
     estimate_cluster_similarity,
@@ -96,6 +97,37 @@ def test_leaf_count_histogram_matches_explicit_condensation(n):
             assert counts[size] == len(extract_leaves(condense_tree(linkage, size)))
 
 
+def test_target_search_reuses_default_condensation_signature():
+    linkage = mst_to_linkage_tree(small_mst())
+    default = condense_tree(linkage, 3, lambda_method="plscan")
+    signatures = list(getattr(condense_tree, "signatures", ()))
+    leaves, labels, strengths = _binary_search_for_n_clusters(linkage, 2, 7)
+    np.testing.assert_array_equal(leaves, extract_leaves(default))
+    np.testing.assert_array_equal(labels, [1, 1, 1, 0, 0, 0, 0])
+    np.testing.assert_array_equal(strengths, np.ones(7))
+    assert list(getattr(condense_tree, "signatures", ())) == signatures
+
+
+def test_layer_tree_skips_an_all_noise_layer():
+    layers = [
+        np.array([0, 0, 1, 1, 2]),
+        np.full(5, -1),
+        np.array([1, -1, -1, 0, -1]),
+    ]
+    assert build_layer_cluster_tree(layers) == {
+        (2, 0): [(0, 1)],
+        (2, 1): [(0, 0)],
+        (3, 0): [(2, 0), (2, 1), (0, 2)],
+    }
+
+
+def test_layer_tree_rejects_mismatched_lengths():
+    with pytest.raises(ValueError):
+        build_layer_cluster_tree(
+            [np.zeros(3, dtype=np.intp), np.zeros(4, dtype=np.intp)]
+        )
+
+
 def test_similarity_counts_birth_but_excludes_death():
     births = np.array([1, 2, 3, 4])
     deaths = np.array([3, 5, 5, 6])
@@ -110,6 +142,7 @@ def test_layer_tree_skips_noise_and_preserves_order_across_thread_counts():
     layers = [rng.integers(-1, k, size=50000) for k in (90, 70, 40, 20, 10, 5)]
     layers[2][layers[2] == -1] = 0
     layers[1][layers[0] == 3] = -1
+    original = np.stack(layers)
     old_threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)
@@ -118,6 +151,7 @@ def test_layer_tree_skips_noise_and_preserves_order_across_thread_counts():
         parallel = build_layer_cluster_tree(layers)
     finally:
         numba.set_num_threads(old_threads)
+    np.testing.assert_array_equal(np.stack(layers), original)
     assert list(serial.items()) == list(parallel.items())
     assert all(parent >= 0 for _, parent in serial)
     children = [pair for group in serial.values() for pair in group]
