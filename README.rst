@@ -58,6 +58,12 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
+For dense Euclidean data, you can try the experimental leaf-query MST backend
+with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesqui")``.
+It shares a KD-tree traversal among points in each leaf during Borůvka rounds.
+This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
+The default remains ``algorithm="boruvka"``.
+
 The first import of the package will take a while, as numba functions will be compiled for the first time. 
 These functions are cached by default; you can tell numba to ignore the cache by setting the environment variable ``FAST_HDBSCAN_NUMBA_CACHE`` to 'false'.
 

@@ -1,10 +1,11 @@
-"""Exact single-tree Borůvka for Euclidean and mutual-reachability distances."""
+"""Exact point- and leaf-query Borůvka for Euclidean and mutual-reachability distances."""
 
 from collections import namedtuple
 
 import numba
 import numpy as np
 
+from .boruvka_sesqui import _node_min_cores, _search_leaves
 from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
@@ -500,29 +501,10 @@ def _query_neighbors(tree, k):
     return _packed_self_query(tree, k)
 
 
-@numba.njit(
-    numba.types.Tuple((numba.float64[:, ::1], numba.int32[:, :], numba.float32[::1]))(
-        NumbaKDTreeType,
-        numba.int64,
-        numba.int64,
-        numba.float32[::1],
-        numba.types.boolean,
-    ),
-    cache=NUMBA_CACHE,
-)
-def parallel_boruvka(
-    tree,
-    n_threads,
-    min_samples=10,
-    sample_weights=np.zeros(1, dtype=np.float32),
-    reproducible=False,
-):
-    """Build the MST in squared units, with a single conversion at the end.
-
-    Fixed query blocks and serial component reductions give both modes the
-    same deterministic result. Keep n_threads and reproducible for callers
-    of the existing compiled interface. Numba controls the worker count.
-    """
+@numba.njit(cache=NUMBA_CACHE)
+def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
+    """Share initialization, bounds and component merges across both traversals."""
+    leaf_queries = numba.literally(leaf_queries)
     n = tree.data.shape[0]
     weighted = sample_weights.shape[0] > 1
     euclidean = not weighted and min_samples <= 1
@@ -578,6 +560,8 @@ def parallel_boruvka(
     targets = np.full(n, -1, dtype=np.int32)
     upper = np.empty(n, dtype=np.float32)
     projections = None
+    # Keep the array passed into the parallel kernel a concrete Numba type.
+    minima = _node_min_cores(tree, core) if leaf_queries else np.empty(0, np.float32)
     while count < n - 1:
         update_component_vectors(tree, disjoint_set, node_components, components)
         _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
@@ -587,7 +571,12 @@ def parallel_boruvka(
             projections = _component_projections(tree.data, components, n - count, core)
         if projections is not None:
             _prune_by_projection(tree, components, core, lower, upper, projections)
-        _search(tree, components, node_components, core, targets, lower, upper)
+        if leaf_queries:
+            _search_leaves(
+                tree, components, node_components, core, minima, targets, lower, upper
+            )
+        else:
+            _search(tree, components, node_components, core, targets, lower, upper)
         before = count
         count = _merge(disjoint_set, components, targets, lower, best, edges, count)
         if before == count:
@@ -600,3 +589,41 @@ def parallel_boruvka(
         # Do not retain the wider working buffer in the fitted estimator.
         result = result.copy()
     return edges, result, np.sqrt(core)
+
+
+@numba.njit(
+    numba.types.Tuple((numba.float64[:, ::1], numba.int32[:, :], numba.float32[::1]))(
+        NumbaKDTreeType,
+        numba.int64,
+        numba.int64,
+        numba.float32[::1],
+        numba.types.boolean,
+    ),
+    cache=NUMBA_CACHE,
+)
+def parallel_boruvka(
+    tree,
+    n_threads,
+    min_samples=10,
+    sample_weights=np.zeros(1, dtype=np.float32),
+    reproducible=False,
+):
+    """Build the MST in squared units, with a single conversion at the end.
+
+    Fixed query blocks and serial component reductions give both modes the
+    same deterministic result. Keep n_threads and reproducible for callers
+    of the existing compiled interface. Numba controls the worker count.
+    """
+    return _boruvka_mst(tree, min_samples, sample_weights, False)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def parallel_boruvka_sesqui(
+    tree,
+    n_threads,
+    min_samples=10,
+    sample_weights=np.zeros(1, dtype=np.float32),
+    reproducible=False,
+):
+    """Exact Borůvka using one independent search per query leaf."""
+    return _boruvka_mst(tree, min_samples, sample_weights, True)

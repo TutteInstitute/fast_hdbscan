@@ -36,9 +36,9 @@ def _minimax_paths(weights):
     return result
 
 
-def _check_exact(x, k, weights=None):
+def _check_exact(x, k, weights=None, algorithm="boruvka"):
     edges, neighbors, cores = compute_minimum_spanning_tree(
-        x, min_samples=k, sample_weights=weights
+        x, min_samples=k, sample_weights=weights, algorithm=algorithm
     )
     n = len(x)
     dists = cdist(x.astype(np.float32), x.astype(np.float32))
@@ -75,9 +75,10 @@ def _check_exact(x, k, weights=None):
     )
 
 
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("k", [1, 2, 9, 31, 32, 99])
 @pytest.mark.parametrize("kind", ["normal", "grid", "duplicates", "line"])
-def test_exact_mutual_reachability(kind, k):
+def test_exact_mutual_reachability(kind, k, algorithm):
     rng = np.random.default_rng(0)
     if kind == "normal":
         x = np.asfortranarray(rng.normal(size=(100, 5)))
@@ -87,25 +88,28 @@ def test_exact_mutual_reachability(kind, k):
         x = np.repeat(rng.normal(size=(5, 2)), 20, axis=0)
     else:
         x = rng.normal(size=(100, 1))
-    _check_exact(x, k)
+    _check_exact(x, k, algorithm=algorithm)
 
 
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("k", [1, 7, 30])
-def test_weighted_core_and_edges(k):
+def test_weighted_core_and_edges(k, algorithm):
     rng = np.random.default_rng(2)
     x = rng.normal(size=(112, 3))
     x[::3] = x[0]
     weights = rng.choice([0.5, 1, 2, 13], size=len(x)).astype(np.float32)
-    _check_exact(x, k, weights)
+    _check_exact(x, k, weights, algorithm)
 
 
-def test_two_points():
-    _check_exact(np.array([[0, 0], [3, 4]]), 1)
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
+def test_two_points(algorithm):
+    _check_exact(np.array([[0, 0], [3, 4]]), 1, algorithm=algorithm)
 
 
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("k", [1, 9, 33])
-def test_zero_weight_edges_across_leaves(k):
-    _check_exact(np.zeros((65, 2)), k)
+def test_zero_weight_edges_across_leaves(k, algorithm):
+    _check_exact(np.zeros((65, 2)), k, algorithm=algorithm)
 
 
 @pytest.mark.parametrize(
@@ -325,8 +329,9 @@ def test_projection_fringe_respects_scale_and_size():
     assert not len(_projection_fringe(x, core))
 
 
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("noisy", [False, True])
-def test_clustered_projection_mst(noisy):
+def test_clustered_projection_mst(noisy, algorithm):
     rng = np.random.default_rng(9)
     x = np.repeat(rng.normal(size=(8, 10)) * 10, 64, axis=0)
     x += rng.normal(size=x.shape)
@@ -337,7 +342,7 @@ def test_clustered_projection_mst(noisy):
     upper = np.full_like(lower, np.inf)
     assert _use_projections(10, 8, components, lower, upper)
     assert not _use_projections(10, 8, components, lower, lower)
-    _check_exact(x, 5)
+    _check_exact(x, 5, algorithm=algorithm)
 
 
 @pytest.mark.parametrize("k", [1, 10, 33])
@@ -354,10 +359,11 @@ def test_query_other_points(k):
     )
 
 
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize(
     "dim,n,clustered", [(2, 17000, False), (20, 2053, False), (15, 12289, True)]
 )
-def test_parallel_determinism(dim, n, clustered):
+def test_parallel_determinism(dim, n, clustered, algorithm):
     # Exercise parallel construction, blocked kNN and component projections.
     rng = np.random.default_rng(4)
     x = rng.integers(0, 150, size=(n, dim))
@@ -367,11 +373,13 @@ def test_parallel_determinism(dim, n, clustered):
     threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)
-        reference = compute_minimum_spanning_tree(x, min_samples=5, reproducible=True)
+        reference = compute_minimum_spanning_tree(
+            x, min_samples=5, reproducible=True, algorithm=algorithm
+        )
         numba.set_num_threads(min(numba.config.NUMBA_NUM_THREADS, 4))
         for reproducible in (False, True):
             result = compute_minimum_spanning_tree(
-                x, min_samples=5, reproducible=reproducible
+                x, min_samples=5, reproducible=reproducible, algorithm=algorithm
             )
             for actual, expected in zip(result, reference):
                 np.testing.assert_array_equal(actual, expected)

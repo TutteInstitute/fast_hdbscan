@@ -1,6 +1,7 @@
 import numpy as np
 import numba
 import numbers
+from scipy.sparse import issparse
 
 from sklearn.base import BaseEstimator, ClusterMixin
 from sklearn.utils import check_array, check_X_y
@@ -17,7 +18,7 @@ from warnings import warn
 from typing import Optional
 
 from .numba_kdtree import kdtree_to_numba, build_kdtree
-from .boruvka import parallel_boruvka
+from .boruvka import parallel_boruvka, parallel_boruvka_sesqui
 from .cluster_trees import (
     mst_to_linkage_tree,
     mst_to_linkage_tree_w_sample_weights,
@@ -39,6 +40,19 @@ from .plots import CondensedTree, SingleLinkageTree, MinimumSpanningTree
 from .prediction import PredictionData
 
 _REPRODUCIBLE_KNN_SEED = 0
+
+
+def _validate_mst_algorithm(algorithm, metric, knn_k):
+    if algorithm not in ("boruvka", "boruvka_sesqui", "kruskal"):
+        raise ValueError(
+            "algorithm must be 'boruvka', 'boruvka_sesqui' or 'kruskal'. "
+            f"Got {algorithm!r}."
+        )
+    if algorithm == "boruvka_sesqui":
+        if metric != "euclidean":
+            raise ValueError("algorithm='boruvka_sesqui' requires metric='euclidean'.")
+        if knn_k is not None:
+            raise ValueError("algorithm='boruvka_sesqui' does not use knn_k.")
 
 
 # Simplified version of sklearn's check_sample_weight
@@ -330,6 +344,7 @@ def fast_hdbscan(
     Run the full HDBSCAN pipeline: MST construction, condensed tree
     extraction, and cluster selection.
     """
+    _validate_mst_algorithm(algorithm, metric, knn_k)
     if metric == "precomputed":
         if sample_weights is not None:
             raise NotImplementedError(
@@ -486,9 +501,11 @@ def compute_minimum_spanning_tree(
         'euclidean' (default), 'precomputed', or any metric supported by
         pynndescent (e.g. 'cosine', 'manhattan', 'minkowski', etc.).
     algorithm : str
-        MST algorithm to use: 'boruvka' (default) or 'kruskal'.
-        - 'boruvka' : parallel Borůvka via KD-tree for euclidean; Borůvka on
-          CoreGraph (float32) for precomputed / pynndescent.
+        MST algorithm to use.
+        - 'boruvka' (default) : point queries for Euclidean KD-trees and
+          Borůvka on CoreGraph (float32) for precomputed / pynndescent.
+        - 'boruvka_sesqui' : experimental exact leaf-query Borůvka for dense
+          Euclidean data. Uses the KD-tree even above 30 dimensions.
         - 'kruskal' : Kruskal DSU on KNN graph for euclidean; Kruskal DSU on
           full CSR edge list (float64) for precomputed / pynndescent.
     knn_k : int or None
@@ -527,10 +544,7 @@ def compute_minimum_spanning_tree(
     core_distances : float64[:], shape (n_samples,)
         Core distance for each sample.
     """
-    if algorithm not in ("boruvka", "kruskal"):
-        raise ValueError(
-            "algorithm must be 'boruvka' or 'kruskal'. Got: %s" % algorithm
-        )
+    _validate_mst_algorithm(algorithm, metric, knn_k)
 
     if cannot_link is not None and cannot_link_groups is not None:
         raise ValueError(
@@ -565,7 +579,16 @@ def compute_minimum_spanning_tree(
 
             return compute_mst_from_precomputed_sparse(data, min_samples)
 
-    if metric not in ("euclidean", "precomputed") or (
+    if algorithm == "boruvka_sesqui":
+        # Explicit exact searches must never fall through to PyNNDescent.
+        data = check_array(data, dtype=np.float32, order="C")
+        if not isinstance(min_samples, numbers.Integral) or min_samples < 1:
+            raise ValueError("min_samples must be a positive integer.")
+        if sample_weights is not None:
+            sample_weights = _check_sample_weight(
+                sample_weights, data, dtype=np.float32
+            )
+    elif metric not in ("euclidean", "precomputed") or (
         data.shape[1] > 30 and sample_weights is None
     ):
         if sample_weights is not None:
@@ -589,7 +612,7 @@ def compute_minimum_spanning_tree(
 
     # metric == "euclidean"
     leaf_size = 40
-    if algorithm == "boruvka" and data.shape[1] <= 5:
+    if algorithm != "kruskal" and data.shape[1] <= 5:
         leaf_size = 10 if data.shape[1] <= 3 else 20
     numba_tree = build_kdtree(data, leaf_size=leaf_size)
 
@@ -608,7 +631,12 @@ def compute_minimum_spanning_tree(
         )
     else:
         n_threads = numba.get_num_threads()
-        edges, neighbors, core_distances = parallel_boruvka(
+        search = (
+            parallel_boruvka_sesqui
+            if algorithm == "boruvka_sesqui"
+            else parallel_boruvka
+        )
+        edges, neighbors, core_distances = search(
             numba_tree,
             n_threads,
             min_samples=min_samples,
@@ -765,7 +793,9 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
     metric : str
         ``'euclidean'``, ``'precomputed'``, or any pynndescent metric.
     algorithm : str
-        ``'boruvka'`` or ``'kruskal'``.
+        ``'boruvka'`` (default), ``'kruskal'`` or ``'boruvka_sesqui'``.
+        The experimental sesqui variant uses exact leaf-to-tree searches
+        for dense Euclidean data and requires ``knn_k=None``.
     knn_k : int or None
         Number of nearest neighbors for KNN graph (Kruskal only).
     cannot_link : scipy sparse matrix or None
@@ -855,7 +885,11 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         self.prediction_data = prediction_data
 
     def fit(self, X, y=None, sample_weight=None, **fit_params):
-
+        _validate_mst_algorithm(self.algorithm, self.metric, self.knn_k)
+        if self.algorithm == "boruvka_sesqui" and issparse(X):
+            raise ValueError(
+                "algorithm='boruvka_sesqui' requires dense Euclidean data."
+            )
         if self.metric == "precomputed":
             # Precomputed sparse graph path: skip dense feature-matrix validations.
             from .precomputed import validate_precomputed_sparse_graph
@@ -1247,7 +1281,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         used, but requires ``pynndescent`` to be installed.
 
     algorithm : str, default='boruvka'
-        The MST algorithm to use.  Must be ``'boruvka'`` or ``'kruskal'``.
+        ``'boruvka'``, ``'kruskal'`` or experimental ``'boruvka_sesqui'``.
+        The latter requires dense Euclidean data and ``knn_k=None``.
         ``'kruskal'`` is required when using ``cannot_link`` constraints.
 
     knn_k : int or None, default=None
@@ -1373,10 +1408,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             ) or self.base_n_clusters <= 0:
                 raise ValueError("Base n clusters must be a positive integer!")
 
-        if self.algorithm not in ("boruvka", "kruskal"):
-            raise ValueError(
-                "algorithm must be 'boruvka' or 'kruskal'. Got: %s" % self.algorithm
-            )
+        _validate_mst_algorithm(self.algorithm, self.metric, self.knn_k)
 
         if self.cannot_link is not None and self.algorithm != "kruskal":
             raise ValueError(
