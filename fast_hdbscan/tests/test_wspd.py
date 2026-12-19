@@ -83,6 +83,41 @@ def test_memo_gfk_matches_materialized_kruskal_across_buffer_boundaries(k):
     assert len(stats) > len(set(row[0] for row in stats))
     with pytest.raises(ValueError, match="block_size"):
         _memo_gfk(tree, block_size=0)
+    with pytest.raises(ValueError, match="cache_size"):
+        _memo_gfk(tree, cache_size=-1)
+
+
+def test_cached_pairs_preserve_edge_order_across_restarts_and_spills():
+    # The three tasks see different frontier sizes. Force edge spills while
+    # older pairs are still unread, then vary the available queue space.
+    x = np.random.default_rng(2).normal(size=(1051, 2)).astype(np.float32)
+    x[::19] = x[0]
+    tree, _ = _prepare(x, 5)
+    expected = _memo_gfk(tree, cache_size=0)
+    for capacity in (1, 256, 1024, 4096):
+        stats = []
+        result = _memo_gfk(tree, cache_size=capacity, block_size=97, stats=stats)
+        np.testing.assert_array_equal(result, expected)
+        assert any(a.band == b.band for a, b in zip(stats, stats[1:]))
+        if capacity == 1:
+            assert any(s.overflows for s in stats)
+        else:
+            assert any(s.cached_pairs for s in stats)
+
+
+def test_cached_pairs_at_exact_band_boundary(monkeypatch):
+    # On a grid many pairs hit the limit exactly. A capped cross search
+    # may also see no eligible edge even though the boxes are closer.
+    x = np.indices((9, 9)).reshape(2, -1).T.copy().astype(np.float32)
+    tree, _ = _prepare(x, 5)
+    expected = _memo_gfk(tree, cache_size=0)
+    limits = np.array([1, 2, 3, 4, 5, 8, 9, np.inf], np.float32)
+    monkeypatch.setattr("fast_hdbscan.wspd._weight_limits", lambda tree: limits)
+    stats = []
+    result = _memo_gfk(tree, block_size=7, cache_size=512, stats=stats)
+    np.testing.assert_array_equal(result, expected)
+    assert any(s.cached_pairs for s in stats)
+    assert all(s.emitted == 0 for s in stats if s.high <= 2)
 
 
 def test_wspd_parallel_determinism():

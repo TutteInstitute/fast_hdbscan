@@ -90,10 +90,15 @@ implementation of `MemoGFK (Wang et al., SIGMOD 2021)
 <https://www.cs.ucr.edu/~ygu/papers/SIGMOD21/hdbscan.pdf>`_.
 It reuses the exact neighbor search, refines the KD-tree to singleton
 leaves and finds the minimum mutual-reachability edge between each
-well-separated pair of subtrees. Kruskal processes these edges in
-increasing weight ranges. The candidate buffers use linear space in the
-number of points, but the work can be quadratic and grows quickly with
-dimension. Equal weights can lead to different trees and cluster assignments.
+well-separated pair of subtrees. This variant of MemoGFK batches edges
+by weight, using core distances to choose the first range. Each task
+caches unresolved subtree pairs in a bounded queue. If the queue fills,
+that task starts from its original subtrees for the next range. Kruskal
+commits a range only after all tasks finish it, so changing the worker
+count preserves the result. The queues and candidate buffers use linear
+space in the number of points, but the work can be quadratic and grows
+quickly with dimension. Equal weights can lead to different trees and
+cluster assignments across backends.
 Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
 ``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
 Euclidean distances directly.
