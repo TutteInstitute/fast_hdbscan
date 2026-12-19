@@ -11,6 +11,7 @@ from fast_hdbscan.boruvka_sesqui import (
     _home_distances,
     _node_min_cores,
     _query_start,
+    _reference_exclusions,
     _search_leaves,
 )
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
@@ -47,11 +48,13 @@ def test_home_distances_match_packed_scan(dim):
 
 
 @pytest.mark.parametrize("scale", [1e-21, 1.0, 1e14])
-@pytest.mark.parametrize("width", [6, 16, 17])
-def test_five_dimensional_screen_preserves_near_ties(scale, width):
+@pytest.mark.parametrize(
+    "dim,width", [(4, 8), (4, 10), (4, 11), (5, 6), (5, 16), (5, 17)]
+)
+def test_leaf_screen_preserves_near_ties(scale, dim, width):
     # Almost equidistant candidates spread across many leaves. The screen
     # and the exact reduction can round to opposite sides of the radius.
-    x = np.random.default_rng(15).normal(size=(537, 5))
+    x = np.random.default_rng(15).normal(size=(537, dim))
     x /= np.linalg.norm(x, axis=1, keepdims=True)
     x[0] = 0
     x[1::5] *= 1 + np.finfo(np.float32).eps
@@ -126,6 +129,23 @@ def test_mixed_leaf_bounds_and_cached_targets():
     hit = active & (best < caps)
     np.testing.assert_array_equal(targets >= 0, hit | cached)
     np.testing.assert_array_equal(graph[hit, targets[hit]], best[hit])
+
+
+def test_reference_exclusions_are_directional_and_round_local():
+    tree = build_kdtree(np.arange(8, dtype=np.float32)[:, None], leaf_size=3)
+    nodes = np.full(3, -1, np.int32)
+    # Both leaves contain an outlier. The best component changes during
+    # the scan of the first leaf. Its runner-up ties the component cap.
+    components = np.array([2, 1, 0, 0, 0, 0, 0, 1], np.int32)
+    lower = np.array([9, 6, 2, 1, 3, 2, 1, 7], np.float32)
+    upper = np.array([6, 10, 10], np.float32)
+    excluded = _reference_exclusions(tree, components, nodes, lower, upper)
+    np.testing.assert_array_equal(excluded, [0, 0, 0])
+    # Relaxing the cap next round makes the first leaf eligible again.
+    upper[0] = 7
+    excluded = _reference_exclusions(tree, components, nodes, lower, upper)
+    np.testing.assert_array_equal(excluded, [-1, -1, 0])
+    np.testing.assert_array_equal(nodes, [-1, -1, -1])
 
 
 def test_mixed_leaf_propagates_incoming_bound_across_blocks():

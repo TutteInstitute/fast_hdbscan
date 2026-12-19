@@ -66,8 +66,10 @@ When ties could change the neighbor order, the search starts at the root.
 During MST construction it batches points in leaves
 that belong to a single component and finds one outgoing edge per batch.
 Late in the search, mixed leaves can supply distance bounds for both ends
-of an edge before workers search the remaining leaves. In higher dimensions
-points share a traversal and keep individual search radii.
+of an edge before workers search the remaining leaves. A component can
+also skip a whole subtree when every point outside the component has a
+lower bound at least as large as its best known outgoing edge weight.
+In higher dimensions points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
 The default remains ``algorithm="boruvka"``.
 

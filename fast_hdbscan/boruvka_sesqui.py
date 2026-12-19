@@ -32,6 +32,43 @@ def _node_min_cores(tree, core):
     return minima
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _reference_exclusions(tree, components, node_components, lower, upper):
+    """Identify a component that can skip each subtree as a search target."""
+    # A mixed leaf can contain a dense cluster and a few distant outliers.
+    # For the component with the smallest lower bound, only the smallest
+    # bound from a *different* component can limit an outgoing edge.
+    excluded = node_components.copy()
+    for node in range(len(excluded) - 1, -1, -1):
+        if node_components[node] >= 0:
+            continue
+        if not tree.is_leaf[node]:
+            left = 2 * node + 1
+            if excluded[left] == excluded[left + 1]:
+                excluded[node] = excluded[left]
+            continue
+
+        start = tree.idx_start[node]
+        first = tree.idx_array[start]
+        component = components[first]
+        best = lower[first]
+        outside = np.float32(np.inf)
+        for pos in range(start + 1, tree.idx_end[node]):
+            i = tree.idx_array[pos]
+            if lower[i] < best:
+                if components[i] != component:
+                    outside = best
+                    component = components[i]
+                best = lower[i]
+            elif components[i] != component:
+                outside = min(outside, lower[i])
+        # lower[i] bounds every external edge incident on i, in either
+        # direction. Caps can only shrink during the subsequent searches.
+        if outside >= upper[component]:
+            excluded[node] = component
+    return excluded
+
+
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
 def _box_gap(bounds, a, b):
     """Squared distance between two axis-aligned boxes."""

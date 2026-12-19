@@ -64,12 +64,34 @@ def kdtree_to_numba(sklearn_kdtree):
     )
 
 
+@numba.njit(inline="always")
+def _small_bounds(tree, start, end, lo, hi, dim):
+    # Keep both extrema in registers across the indirect row loads. Literal
+    # widths let LLVM remove the dimension checks from the scan.
+    l0 = l1 = l2 = l3 = l4 = np.float32(np.inf)
+    h0 = h1 = h2 = h3 = h4 = np.float32(-np.inf)
+    for pos in range(start, end):
+        row = tree.data[tree.idx_array[pos]]
+        l0, h0 = min(l0, row[0]), max(h0, row[0])
+        l1, h1 = min(l1, row[1]), max(h1, row[1])
+        if dim >= 3:
+            l2, h2 = min(l2, row[2]), max(h2, row[2])
+        if dim >= 4:
+            l3, h3 = min(l3, row[3]), max(h3, row[3])
+        if dim >= 5:
+            l4, h4 = min(l4, row[4]), max(h4, row[4])
+    lo[0], hi[0] = l0, h0
+    lo[1], hi[1] = l1, h1
+    if dim >= 3:
+        lo[2], hi[2] = l2, h2
+    if dim >= 4:
+        lo[3], hi[3] = l3, h3
+    if dim >= 5:
+        lo[4], hi[4] = l4, h4
+
+
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
-def _build_node(tree, node):
-    start = tree.idx_start[node]
-    end = tree.idx_end[node]
-    lo = tree.node_bounds[0, node]
-    hi = tree.node_bounds[1, node]
+def _scan_bounds(tree, start, end, lo, hi):
     for j in range(tree.data.shape[1]):
         lo[j] = np.inf
         hi[j] = -np.inf
@@ -78,6 +100,25 @@ def _build_node(tree, node):
         for j in range(tree.data.shape[1]):
             lo[j] = min(lo[j], row[j])
             hi[j] = max(hi[j], row[j])
+
+
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _build_node(tree, node):
+    start = tree.idx_start[node]
+    end = tree.idx_end[node]
+    lo = tree.node_bounds[0, node]
+    hi = tree.node_bounds[1, node]
+    dim = tree.data.shape[1]
+    if dim == 2:
+        _small_bounds(tree, start, end, lo, hi, 2)
+    elif dim == 3:
+        _small_bounds(tree, start, end, lo, hi, 3)
+    elif dim == 4:
+        _small_bounds(tree, start, end, lo, hi, 4)
+    elif dim == 5:
+        _small_bounds(tree, start, end, lo, hi, 5)
+    else:
+        _scan_bounds(tree, start, end, lo, hi)
 
     # The widest axis is available from the bounds. Avoid a second scan
     # of the points in every internal node.
@@ -265,6 +306,50 @@ def _median_of_three_pivot(data, idx_array, axis, left, right):
     return mid
 
 
+_PARTITION_BLOCK = 32
+
+
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _partition_blocks(data, order, axis, i, j, pivot, pivot_idx):
+    # Collect misplaced positions in scan order. Incrementing a count by
+    # the comparison result avoids an unpredictable branch on each point.
+    left = np.empty(_PARTITION_BLOCK, np.intp)
+    right = np.empty(_PARTITION_BLOCK, np.intp)
+    n_left = n_right = used_left = used_right = 0
+    while j - i >= 2 * _PARTITION_BLOCK:
+        if used_left == n_left:
+            used_left = n_left = 0
+            for pos in range(i, i + _PARTITION_BLOCK):
+                idx = order[pos]
+                x = data[idx, axis]
+                left[n_left] = pos
+                n_left += (x > pivot) | ((x == pivot) & (idx >= pivot_idx))
+            i += _PARTITION_BLOCK
+        if used_right == n_right:
+            used_right = n_right = 0
+            for pos in range(j, j - _PARTITION_BLOCK, -1):
+                idx = order[pos]
+                x = data[idx, axis]
+                right[n_right] = pos
+                n_right += (x < pivot) | ((x == pivot) & (idx < pivot_idx))
+            j -= _PARTITION_BLOCK
+
+        count = min(n_left - used_left, n_right - used_right)
+        for k in range(count):
+            a, b = left[used_left + k], right[used_right + k]
+            order[a], order[b] = order[b], order[a]
+        used_left += count
+        used_right += count
+
+    # Resume at the first unmatched position, if any. This reproduces
+    # the scalar partition's swaps, including the order within each leaf.
+    if used_left < n_left:
+        i = left[used_left]
+    if used_right < n_right:
+        j = right[used_right]
+    return i, j
+
+
 @numba.njit(
     "intp(float32[:,::1], intp[::1], intp, intp, intp, intp)",
     fastmath=True,
@@ -287,6 +372,10 @@ def _partition_indices(data, idx_array, axis, left, right, pivot_idx):
 
     i = left
     j = right - 2
+    if j - i >= 4 * _PARTITION_BLOCK:
+        i, j = _partition_blocks(
+            data, idx_array, axis, i, j, pivot_value, pivot_original_idx
+        )
 
     while True:
         # Find element from left that should be on right
@@ -631,34 +720,34 @@ def _insert_neighbor(distances, indices, d, j):
 def _leaf_distances(data, point, start, end, scratch, dim):
     # Keep this loop independent of the branchy sorted-list updates. Constant
     # widths let LLVM unroll the inner loop and vectorize across points.
-    closest = np.float32(np.inf)
     for pos in range(start, end):
         d = np.float32(0)
         for axis in range(dim):
             delta = point[axis] - data[pos, axis]
             d += delta * delta
         scratch[pos - start] = d
-        closest = min(closest, d)
-    return closest
 
 
 @numba.njit(inline="always")
-def _screen_leaf_5d(packed, point, start, end, scratch, distances, indices, limit):
-    # A constant-width pass can reject a whole leaf. Unlike rdist, its
-    # reduction may be reassociated, so only rdist may accept a neighbor.
-    # Both sums have five nonnegative squared terms. Allow 32 float32 eps
-    # for the two reductions and absolute slack for underflow.
-    slack = np.float32(32 * np.finfo(np.float32).eps)
+def _screen_leaf(packed, point, start, end, distances, indices, limit, dim):
+    # Constant-width arithmetic can be reassociated. Use it only to reject
+    # candidates, with slack for both reductions of at most five squared
+    # terms and a floor for underflow. Only rdist may accept a neighbor.
+    scale = np.float32(1 + 32 * np.finfo(np.float32).eps)
     floor = np.float32(32 * np.finfo(np.float32).tiny)
-    bound = limit * (np.float32(1) + slack) + floor
-    closest = _leaf_distances(packed, point, start, end, scratch, 5)
-    if closest <= bound:
-        for pos in range(start, end):
-            if scratch[pos - start] <= bound:
-                d = rdist(point, packed[pos])
-                if d < limit:
-                    _insert_neighbor(distances, indices, d, pos)
-                    limit = distances[-1]
+    bound = limit * scale + floor
+    for pos in range(start, end):
+        estimate = np.float32(0)
+        for axis in range(dim):
+            delta = point[axis] - packed[pos, axis]
+            estimate += delta * delta
+        if estimate <= bound:
+            d = rdist(point, packed[pos])
+            if d < limit:
+                _insert_neighbor(distances, indices, d, pos)
+                limit = distances[-1]
+                # Tighten the screen immediately, without a second leaf scan.
+                bound = limit * scale + floor
     return limit
 
 
@@ -690,10 +779,18 @@ def _query_point(
                     _leaf_distances(packed, point, start, end, scratch, 2)
                 elif dim == 3:
                     _leaf_distances(packed, point, start, end, scratch, 3)
-                elif home is not None and dim == 5 and len(distances) <= 16:
-                    limit = _screen_leaf_5d(
-                        packed, point, start, end, scratch, distances, indices, limit
-                    )
+                elif home is not None and (
+                    (dim == 4 and len(distances) <= 10)
+                    or (dim == 5 and len(distances) <= 16)
+                ):
+                    if dim == 4:
+                        limit = _screen_leaf(
+                            packed, point, start, end, distances, indices, limit, 4
+                        )
+                    else:
+                        limit = _screen_leaf(
+                            packed, point, start, end, distances, indices, limit, 5
+                        )
                     # The screen has already inserted all qualifying points.
                     end = start
                 else:

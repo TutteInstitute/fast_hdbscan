@@ -9,6 +9,7 @@ from .boruvka_sesqui import (
     _leaf_self_query,
     _node_min_cores,
     _query_batch,
+    _reference_exclusions,
     _search_leaves,
 )
 from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
@@ -513,6 +514,7 @@ def _search_batch_pass(
     tree,
     components,
     node_components,
+    excluded,
     core,
     minima,
     targets,
@@ -537,7 +539,7 @@ def _search_batch_pass(
                 _query_points(
                     tree,
                     components,
-                    node_components,
+                    excluded,
                     core,
                     targets,
                     lower,
@@ -573,7 +575,7 @@ def _search_batch_pass(
                 tree,
                 query,
                 components,
-                node_components,
+                excluded,
                 core,
                 minima,
                 targets,
@@ -588,8 +590,24 @@ def _search_batch_pass(
 
 @numba.njit(cache=NUMBA_CACHE)
 def _search_batches(
-    tree, components, node_components, core, minima, targets, lower, upper, split=False
+    tree,
+    components,
+    node_components,
+    core,
+    minima,
+    targets,
+    lower,
+    upper,
+    split=False,
+    filter_nodes=True,
 ):
+    # Freeze target exclusions before workers update lower bounds. Source
+    # batching must still use the true partition, even for excluded leaves.
+    excluded = node_components
+    if filter_nodes:
+        excluded = _reference_exclusions(
+            tree, components, node_components, lower, upper
+        )
     # Mixed leaves straddle component boundaries. Search them first when
     # their edges can seed missing caps for entire homogeneous subtrees.
     # Both passes read frozen caps and write disjoint sets of source rows.
@@ -598,6 +616,7 @@ def _search_batches(
             tree,
             components,
             node_components,
+            excluded,
             core,
             minima,
             targets,
@@ -611,6 +630,7 @@ def _search_batches(
         tree,
         components,
         node_components,
+        excluded,
         core,
         minima,
         targets,
@@ -790,6 +810,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
                 lower,
                 upper,
                 seed and projections is None,
+                n - count <= 64,
             )
         elif leaf_queries:
             _search_leaves(
