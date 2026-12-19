@@ -15,8 +15,13 @@ import numbers
 import numba
 import numpy as np
 
-from pynndescent.distances import fast_distance_alternatives, named_distances
-from pynndescent.utils import check_and_mark_visited
+from pynndescent.distances import (
+    fast_distance_alternatives,
+    named_distances,
+    squared_euclidean,
+)
+from pynndescent.kernels import _four_sqeuclidean
+from pynndescent.utils import check_and_mark_visited, simple_heap_push
 
 from .disjoint_set import ds_find, ds_rank_create, ds_union_by_rank
 from .nndescent import build_knn_graph
@@ -111,6 +116,156 @@ def _reverse_arcs(ids):
             adjacent[cursor[j]] = i
             cursor[j] += 1
     return offsets, adjacent
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _core_risk(ids, distances, m):
+    """Rank suspect rows using only their neighborhoods (m >= 3).
+
+    A missed neighbor can inflate the m-th distance relative to nearby
+    cores and open a gap just inside rank m. Discount this evidence
+    when the retained row reaches well past the core radius.
+    """
+    scores = np.zeros(len(ids), np.float32)
+    for i in numba.prange(len(ids)):
+        core = distances[i, m - 1]
+        tail = distances[i, -1]
+        inner = distances[i, m - 3]
+        if inner <= 0 or core < 0.8 * tail or not np.isfinite(tail):
+            continue
+        total = 0.0
+        for p in range(m):
+            total += distances[ids[i, p], m - 1]
+        if total > 0:
+            scores[i] = (core * m / total) * (core / tail) * (core / inner)
+    return scores
+
+
+@numba.njit(inline="always")
+def _collect_new(seen, touched, end, neighbors):
+    for j in neighbors:
+        if not check_and_mark_visited(seen, j):
+            touched[end] = j
+            end += 1
+    return end
+
+
+@numba.njit(fastmath=True, inline="always")
+def _batch_distances(x, i, touched, start, end, out):
+    p = start
+    while p + 4 <= end:
+        out[p], out[p + 1], out[p + 2], out[p + 3] = _four_sqeuclidean(
+            x[i], x, touched[p], touched[p + 1], touched[p + 2], touched[p + 3]
+        )
+        p += 4
+    while p < end:
+        out[p] = squared_euclidean(x[i], x[touched[p]])
+        p += 1
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE, fastmath=True)
+def _refine_rows(
+    x,
+    ids,
+    distances,
+    rows,
+    offsets,
+    adjacent,
+    m,
+    threads,
+    n_probes,
+    n_bridges,
+    max_incoming,
+):
+    """Search from a frozen graph. Each worker writes only its own copies."""
+    k = ids.shape[1]
+    new_ids = ids[rows]
+    new_ds = distances[rows]
+    for t in numba.prange(threads):
+        seen = np.zeros((len(ids) + 7) // 8, np.uint8)
+        touched = np.empty(1 + k + n_probes * k + n_bridges * max_incoming, np.int32)
+        squared = np.empty(len(touched), np.float32)
+        frontier = np.empty(n_bridges, np.int32)
+        costs = np.empty(n_bridges, np.float32)
+        for h in range(t * len(rows) // threads, (t + 1) * len(rows) // threads):
+            i = rows[h]
+            check_and_mark_visited(seen, i)
+            touched[0] = i
+            start = _collect_new(seen, touched, 1, ids[i])
+
+            # Use the nearest unseen two-hop neighbors as bridges even
+            # if none of them improve the core distance directly.
+            mid = start
+            for j in ids[i, :n_probes]:
+                mid = _collect_new(seen, touched, mid, ids[j])
+            _batch_distances(x, i, touched, start, mid, squared)
+            frontier.fill(-1)
+            costs.fill(np.inf)
+            for p in range(start, mid):
+                if squared[p] < costs[0]:
+                    simple_heap_push(costs, frontier, squared[p], touched[p])
+
+            # On the third hop, follow only incoming arcs. This can
+            # reach points that occur on no other outgoing lists.
+            # Spread the budget over a hub's whole list, which is
+            # ordered by input index, not distance.
+            end = mid
+            for j in frontier:
+                if j >= 0:
+                    a, b = offsets[j], offsets[j + 1]
+                    if b - a <= max_incoming:
+                        end = _collect_new(seen, touched, end, adjacent[a:b])
+                    else:
+                        step = (b - a) / max_incoming
+                        for r in range(max_incoming):
+                            v = adjacent[a + int(r * step)]
+                            if not check_and_mark_visited(seen, v):
+                                touched[end] = v
+                                end += 1
+            _batch_distances(x, i, touched, mid, end, squared)
+            row, dist = new_ids[h], new_ds[h]
+            for p in range(start, end):
+                if squared[p] < dist[m - 1] * dist[m - 1]:
+                    d = np.sqrt(squared[p])
+                    if d >= dist[m - 1]:
+                        continue
+                    q = k - 1
+                    while q > 0 and d < dist[q - 1]:
+                        row[q] = row[q - 1]
+                        dist[q] = dist[q - 1]
+                        q -= 1
+                    row[q] = touched[p]
+                    dist[q] = d
+            # Reset only the visited bytes, once the whole query is done.
+            for p in range(end):
+                seen[touched[p] >> 3] = 0
+    return new_ids, new_ds
+
+
+def _refine_cores(x, ids, distances, m):
+    """Revisit at most the riskiest tenth of the Euclidean index."""
+    scores = _core_risk(ids, distances, m)
+    rank = len(ids) - len(ids) // 10 - 1
+    cutoff = max(1.10, np.partition(scores, rank)[rank])
+    rows = np.flatnonzero(scores > cutoff)
+    # Do not transpose the entire graph for a handful of queries.
+    if len(rows) * 1000 < len(ids):
+        return 0
+    offsets, adjacent = _reverse_arcs(ids)
+    ids[rows], distances[rows] = _refine_rows(
+        x,
+        ids,
+        distances,
+        rows,
+        offsets,
+        adjacent,
+        m,
+        numba.get_num_threads(),
+        n_probes=min(12, ids.shape[1]),
+        n_bridges=32,
+        max_incoming=40,
+    )
+    return len(rows)
 
 
 @numba.njit(inline="always")
@@ -405,14 +560,15 @@ def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
         )
     # Keep the general builder for explicit widths, small inputs, large
     # neighborhoods and metrics with their own PyNNDescent build path.
-    if (
+    auto_index = (
         knn_k is None
         and n >= 1024
         and min_samples <= (20 if metric == "cosine" else 32)
         and metric in ("euclidean", "cosine")
         and not metric_kwds
         and data.shape[1] < 512
-    ):
+    )
+    if auto_index:
         from ._nndescent_index import build_mst_index
 
         index, ids, distances = build_mst_index(data, min_samples, metric, random_state)
@@ -434,6 +590,14 @@ def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
     if proxy:
         dist = index._true_distance_func
     _repair_rows(index._raw_data, dist, ids, distances, metric == "cosine", proxy)
+    if (
+        auto_index
+        and metric == "euclidean"
+        and n >= 100_000
+        and 20 <= data.shape[1] <= 64
+        and 5 <= min_samples <= 16
+    ):
+        _refine_cores(index._raw_data, ids, distances, min_samples)
     core = (
         np.zeros(n)
         if min_samples == 1

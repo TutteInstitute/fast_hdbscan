@@ -9,6 +9,8 @@ Use --reference leaf for a full comparison or --reference phase2 with the
 historical checkout on PYTHONPATH as described in bench_phase2_nndescent.
 The optional output stores tree and neighbor arrays for offline comparisons.
 The sampled neighbor reference scans all points without making an n by n matrix.
+For a folded 12D manifold in 48D, use --kind manifold --intrinsic 12 --dim 48
+--noise 0.01 --seed 73. Add --no-refine to isolate the cost of refinement.
 """
 import argparse
 import json
@@ -25,6 +27,32 @@ from benchmarking.bench_boruvka import dataset
 from benchmarking.bench_phase2_nndescent import check_tree, quality, reweighted_error
 from fast_hdbscan import boruvka_nndescent as backend
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
+
+
+def manifold(n, dimension, intrinsic, seed, noise=0.0):
+    """Fold a latent Gaussian sheet, then rotate it into all coordinates."""
+    if not 2 <= intrinsic < dimension:
+        raise ValueError("Require 2 <= intrinsic < dimension.")
+    rng = np.random.default_rng(seed)
+    if intrinsic == 2:
+        t = (1.5 + 3 * rng.random(n)) * np.pi
+        height = 21 * rng.random(n) - 10.5
+        lifted = np.column_stack([t * np.cos(t), height, t * np.sin(t)])
+    else:
+        z = rng.standard_normal((n, intrinsic))
+        width = dimension - intrinsic
+        directions = rng.standard_normal((intrinsic, width)) * (2 / np.sqrt(intrinsic))
+        phase = rng.uniform(-np.pi, np.pi, width)
+        lifted = np.empty((n, dimension), np.float64)
+        lifted[:, :intrinsic] = z
+        lifted[:, intrinsic:] = np.sqrt(intrinsic / width) * np.sin(
+            z @ directions + phase
+        )
+    rotation, _ = np.linalg.qr(rng.standard_normal((dimension, lifted.shape[1])))
+    x = lifted @ rotation.T
+    if noise:
+        x += noise * rng.standard_normal(x.shape)
+    return x.astype(np.float32)
 
 
 @numba.njit(parallel=True, cache=True)
@@ -57,7 +85,24 @@ def main():
     parser.add_argument("--n", type=int, default=1_000_000)
     parser.add_argument("--dim", type=int, default=10)
     parser.add_argument(
-        "--kind", choices=["normal", "blobs", "noisy"], default="normal"
+        "--kind", choices=["normal", "blobs", "noisy", "manifold"], default="normal"
+    )
+    parser.add_argument(
+        "--intrinsic",
+        type=int,
+        default=2,
+        help="Latent dimensions for manifold (2 gives a Swiss roll)",
+    )
+    parser.add_argument(
+        "--noise",
+        type=float,
+        default=0.0,
+        help="Ambient noise standard deviation for manifold",
+    )
+    parser.add_argument(
+        "--no-refine",
+        action="store_true",
+        help="Disable selective core refinement only",
     )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -82,9 +127,34 @@ def main():
     # Warm the local and disconnected paths without allocating a full
     # benchmark graph. Measure the high-water mark before validation.
     mst(dataset("blobs", max(4096, args.min_samples + 1), args.dim, 41))
-    x = dataset(args.kind, args.n, args.dim, args.seed)
+    if args.kind == "manifold":
+        x = manifold(args.n, args.dim, args.intrinsic, args.seed, args.noise)
+    else:
+        x = dataset(args.kind, args.n, args.dim, args.seed)
+    if (
+        not args.no_refine
+        and args.n >= 100_000
+        and 20 <= args.dim <= 64
+        and 5 <= args.min_samples <= 16
+    ):
+        # Compile both the scorer and the walk before timing even when
+        # the input is too easy to trigger any walks.
+        warm = dataset("normal", 4096, args.dim, 41).astype(np.float32)
+        from fast_hdbscan._nndescent_index import build_mst_index
+
+        _, ids, ds = build_mst_index(warm, args.min_samples, "euclidean", 0)
+        backend._refine_cores(warm, ids, ds, args.min_samples)
+    refine = backend._refine_cores
     original = backend._boruvka
     row = dict(vars(args), pynndescent=pynndescent.__version__)
+
+    def timed_refine(*params):
+        if args.no_refine:
+            return 0
+        start = perf_counter()
+        row["refined_rows"] = refine(*params)
+        row["refine_s"] = perf_counter() - start
+        return row["refined_rows"]
 
     def timed_tree(index, ids, distances, core, dist):
         row["width"] = ids.shape[1]
@@ -95,11 +165,14 @@ def main():
 
     reference = None
     for r in range(args.repeats):
-        with patch.object(backend, "_boruvka", timed_tree):
+        row.update(refined_rows=0, refine_s=0.0)
+        with patch.object(backend, "_boruvka", timed_tree), patch.object(
+            backend, "_refine_cores", timed_refine
+        ):
             start = perf_counter()
             e, ids, core = mst(x)
             row["total_s"] = perf_counter() - start
-        row["other_s"] = row["total_s"] - row["tree_s"]
+        row["other_s"] = row["total_s"] - row["tree_s"] - row["refine_s"]
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         row["peak_mib"] = rss / (2**20 if sys.platform == "darwin" else 1024)
         row.update(repeat=r, weight=e[:, 2].sum(), largest=e[:, 2].max())

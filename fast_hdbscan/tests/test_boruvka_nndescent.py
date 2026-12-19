@@ -315,3 +315,95 @@ def test_candidate_capacity_covers_all_outgoing_neighbors(dimension):
             for m in range(1, 21 if angular else 33):
                 width, capacity = _widths(m, dimension, n, angular)
                 assert m <= width <= capacity
+
+
+def test_selective_refinement_reaches_missing_neighbor_through_incoming_arc():
+    from fast_hdbscan.boruvka_nndescent import _refine_cores
+
+    # The only route from 0 to its missing nearest neighbor is via
+    # an unseen point at distance >= 15 followed by an incoming arc.
+    x = np.array([0, *range(10, 28), 0.5], np.float32)[:, None]
+    matrix = cdist(x, x)
+    ids = np.argsort(matrix, axis=1)[:, 1:6].astype(np.int32)
+    ids[0] = np.arange(1, 6)
+    ids[-1] = np.arange(6, 11)
+    d = np.take_along_axis(matrix, ids, axis=1).astype(np.float32)
+    old = d.copy()
+    assert _refine_cores(x, ids, d, 5) == 2
+    np.testing.assert_array_equal(ids[0], [19, 1, 2, 3, 4])
+    np.testing.assert_array_equal(d[0], [0.5, 10, 11, 12, 13])
+    np.testing.assert_array_equal(old[1:-1], d[1:-1])
+    assert (d <= old).all()
+    np.testing.assert_array_equal(d, np.take_along_axis(matrix, ids, axis=1))
+
+
+def test_refinement_is_bounded_and_uses_a_snapshot():
+    from fast_hdbscan.boruvka_nndescent import _refine_cores
+
+    rng = np.random.default_rng(872)
+    x = rng.standard_normal((400, 24)).astype(np.float32)
+    matrix = cdist(x, x)
+    # Deliberately omit a close neighbor on many rows.
+    ids = np.argsort(matrix, axis=1)[:, 2:22].astype(np.int32)
+    ds = np.take_along_axis(matrix, ids, axis=1).astype(np.float32)
+    previous = numba.get_num_threads()
+    try:
+        results = []
+        for nt in (1, min(4, numba.config.NUMBA_NUM_THREADS)):
+            numba.set_num_threads(nt)
+            near, dist = ids.copy(), ds.copy()
+            count = _refine_cores(x, near, dist, 9)
+            assert 0 < (dist[:, 8] < ds[:, 8]).sum() <= count <= len(x) // 10
+            assert (dist <= ds).all()
+            assert (np.diff(dist, axis=1) >= 0).all()
+            assert (near != np.arange(len(x))[:, None]).all()
+            assert (np.diff(np.sort(near, axis=1), axis=1) > 0).all()
+            np.testing.assert_allclose(
+                dist, np.take_along_axis(matrix, near, axis=1), rtol=1e-6
+            )
+            results.append((near, dist))
+        for a, b in zip(*results):
+            np.testing.assert_array_equal(a, b)
+    finally:
+        numba.set_num_threads(previous)
+
+
+def test_refinement_skips_zero_cores_and_well_separated_tail(monkeypatch):
+    from fast_hdbscan import boruvka_nndescent as backend
+
+    def unexpected(*args):
+        pytest.fail("No reverse graph is needed for these rows")
+
+    monkeypatch.setattr(backend, "_reverse_arcs", unexpected)
+    ids = (
+        np.arange(40, dtype=np.int32)[:, None] + np.arange(1, 13, dtype=np.int32)
+    ) % 40
+    x = np.zeros((40, 20), np.float32)
+    d = np.zeros(ids.shape, np.float32)
+    assert backend._refine_cores(x, ids, d, 5) == 0
+    d[:] = np.arange(1, 13)
+    assert backend._refine_cores(x, ids, d, 5) == 0
+
+
+def test_projection_leaves_update_disjoint_heaps():
+    from fast_hdbscan._nndescent_index import _init_euclidean
+    from pynndescent.utils import make_heap
+
+    # Two trees with differently padded leaves. The second tree
+    # contributes neighbors across the first tree's split.
+    leaves = np.array(
+        [[0, 1, 2, 3, 4], [5, 6, 7, -1, -1], [0, 2, 4, 6, -1], [1, 3, 5, 7, -1]],
+        np.int32,
+    )
+    x = np.random.default_rng(28).normal(size=(8, 20)).astype(np.float32)
+    graph = make_heap(8, 3)
+    _init_euclidean(x, graph, leaves, numba.get_num_threads())
+    ref = cdist(x, x)
+    for i in range(len(x)):
+        candidates = set(leaves[(leaves == i).any(axis=1)].ravel()) - {-1, i}
+        expected = sorted(candidates, key=lambda j: ref[i, j])[:3]
+        assert sorted(graph[0][i]) == sorted(expected)
+        np.testing.assert_allclose(graph[1][i], ref[i, graph[0][i]] ** 2, rtol=1e-6)
+    leaves[1, 0] = 0
+    with pytest.raises(ValueError, match="partition"):
+        _init_euclidean(x, make_heap(8, 3), leaves, numba.get_num_threads())

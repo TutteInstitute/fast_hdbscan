@@ -1,7 +1,7 @@
 """A construction-only PyNNDescent index for the ANN Boruvka backend.
 
-Keep the projection forest and the sorted rows. Use PyNNDescent's leaf
-join, batched distance kernels and heap updates, but sample join partners
+Keep the projection forest and the sorted rows. Use PyNNDescent's batched
+distance kernels and heap updates, but sample join partners
 from one reverse adjacency list instead of maintaining two more heaps
 per point. The sampling width can exceed the degree we keep for search.
 """
@@ -19,12 +19,18 @@ from pynndescent.distances import (
     squared_euclidean,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
-from pynndescent.kernels import generate_graph_update_array_batched, select_kernel
+from pynndescent.kernels import (
+    KERNEL_SQEUCLIDEAN,
+    _four_sqeuclidean,
+    _join_row,
+    select_kernel,
+)
 from pynndescent.pynndescent_ import init_rp_tree
 from pynndescent.utils import (
     CANDIDATE_CAP_MULTIPLIER,
     _keep_candidate,
     apply_sorted_graph_update_array,
+    checked_flagged_heap_push,
     deheap_sort,
     l2_normalize_rows_into,
     make_heap,
@@ -147,10 +153,123 @@ def _sample_candidates(graph, new, old, seed):
             old[i, p] = -1
 
 
+@numba.njit(inline="always")
+def _try_pair(graph, i, j, distance):
+    ids, priorities, flags = graph
+    for u, v in ((i, j), (j, i)):
+        if distance < priorities[u, 0]:
+            checked_flagged_heap_push(
+                priorities[u], ids[u], flags[u], np.float32(distance), v, np.uint8(1)
+            )
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True, fastmath=True)
+def _init_euclidean(data, graph, leaves, threads):
+    """Join each tree separately. Its leaves partition the points.
+
+    The dense hybrid forest stores whole trees consecutively with -1
+    padding. Within a tree, no two leaves can write to the same heap.
+    Gather a leaf in local memory for PyNNDescent's four-way kernel.
+    """
+    scratch = np.empty((threads, leaves.shape[1], data.shape[1]), np.float32)
+    # Verify exclusive ownership before writing to shared heaps.
+    seen = np.zeros(len(data), np.uint8)
+    first = 0
+    while first < len(leaves):
+        seen.fill(0)
+        end = first
+        count = 0
+        while count < len(data) and end < len(leaves):
+            for idx in leaves[end]:
+                if idx < 0:
+                    break
+                if idx >= len(data) or seen[idx]:
+                    raise ValueError("Invalid projection tree partition.")
+                seen[idx] = 1
+                count += 1
+            end += 1
+        if count != len(data):
+            raise ValueError("Expected one partition per projection tree.")
+        for t in numba.prange(threads):
+            local = scratch[t]
+            start = first + t * (end - first) // threads
+            stop = first + (t + 1) * (end - first) // threads
+            for leaf in range(start, stop):
+                points = leaves[leaf]
+                size = 0
+                for i in points:
+                    if i < 0:
+                        break
+                    for col in range(data.shape[1]):
+                        local[size, col] = data[i, col]
+                    size += 1
+                for p in range(size - 1):
+                    i = points[p]
+                    q = p + 1
+                    while q + 4 <= size:
+                        values = _four_sqeuclidean(
+                            local[p], local, q, q + 1, q + 2, q + 3
+                        )
+                        for r in range(4):
+                            _try_pair(graph, i, points[q + r], values[r])
+                        q += 4
+                    for r in range(q, size):
+                        _try_pair(
+                            graph, i, points[r], squared_euclidean(local[p], local[r])
+                        )
+        first = end
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True, fastmath=True)
+def _join_candidates(updates, counts, new, old, graph, data, kernel, threads):
+    """Pack active candidates so the pair kernel never traverses padding."""
+    priorities = graph[1]
+    size = len(new) // threads + 1
+    for t in numba.prange(threads):
+        packed = np.empty(2 * new.shape[1], np.int32)
+        written = 0
+        for i in range(t * size, min((t + 1) * size, len(new))):
+            if new[i, 0] < 0:
+                continue
+            fresh = 0
+            for j in new[i]:
+                if j < 0:
+                    break
+                packed[fresh] = j
+                fresh += 1
+            end = fresh
+            for j in old[i]:
+                if j < 0:
+                    break
+                packed[end] = j
+                end += 1
+            # The new prefix visits exactly the new-new and new-old pairs.
+            for p in range(fresh):
+                v = packed[p]
+                written = _join_row(
+                    updates,
+                    t,
+                    written,
+                    updates.shape[1],
+                    v,
+                    data[v],
+                    priorities[v, 0],
+                    packed[:end],
+                    p + 1,
+                    priorities,
+                    data,
+                    kernel,
+                )
+        counts[t] = written
+
+
 @numba.njit(cache=NUMBA_CACHE)
 def _descent(data, graph, leaves, dist, kernel, capacity, seed, threads):
     n, width = graph[0].shape
-    init_rp_tree(data, dist, graph, leaves, threads)
+    if kernel == KERNEL_SQEUCLIDEAN:
+        _init_euclidean(data, graph, leaves, threads)
+    else:
+        init_rp_tree(data, dist, graph, leaves, threads)
     new = np.empty((n, capacity), np.int32)
     old = np.empty_like(new)
     # Each pivot emits at most one update per new-new or new-old
@@ -168,7 +287,7 @@ def _descent(data, graph, leaves, dist, kernel, capacity, seed, threads):
         changes = 0
         for start in range(0, n, block):
             end = start + block
-            generate_graph_update_array_batched(
+            _join_candidates(
                 updates,
                 counts,
                 new[start:end],

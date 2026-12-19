@@ -119,7 +119,7 @@ with a finite, symmetric distance and ``1 <= min_samples < n_samples``.
 This option builds one PyNNDescent graph, even for low-dimensional
 Euclidean data. Leave ``knn_k=None`` for automatic tuning. For data with
 at least 1,024 rows and fewer than 512 features the tuned path uses
-PyNNDescent's projection forest, leaf initialization and batched distance
+PyNNDescent's projection forest and batched distance
 kernels. It supports Euclidean distance up to ``min_samples=32`` and
 cosine distance up to ``min_samples=20``. Each descent round
 samples forward and reverse neighbors separately for new and old edges.
@@ -128,6 +128,16 @@ shorter rows while still finding close neighbors for core distances.
 For example, at ``min_samples=9`` in 10 dimensions it stores 24 neighbors
 and considers up to 40 candidates per list. Cosine keeps 28 neighbors
 and considers up to 36 candidates per list for the same input size.
+
+On Euclidean inputs with at least 100,000 rows, 20–64 features and
+``5 <= min_samples <= 16``, automatic tuning revisits up to 10% of rows
+before computing the tree. The score favors unusually large core distances
+compared with nearby points, a gap just inside the core radius and little
+distance left to the end of the row. The search follows short paths
+through the graph, including reverse edges. Only closer neighbors can
+enter the first ``min_samples`` positions. The search is skipped if fewer
+than 0.1% of rows qualify. These heuristics target data with lower intrinsic
+dimension, including curved manifolds.
 
 Setting ``knn_k`` explicitly selects the general PyNNDescent builder.
 Other metrics, custom metric arguments and inputs outside the tuned
@@ -165,7 +175,10 @@ The benchmark times index construction separately and uses the same
 core distances for every method. To measure the complete tuned path,
 run ``python -m benchmarking.bench_nndescent_scale --n 1000000 --dim 10``.
 It checks connectivity and compares a random sample of neighborhoods
-against a full scan. Add ``--reference leaf`` to compare the full tree
+against a full scan. To test a noisy 12-dimensional sheet folded into
+48 dimensions, use ``--dim 48 --kind manifold --intrinsic 12 --noise 0.01
+--seed 73``. Use ``--no-refine`` to time the same index without the extra
+search. Add ``--reference leaf`` to compare the full tree
 and reweight the selected edges with exact core distances. Use a fresh
 process per case for peak memory. Timing excludes JIT warmup, data
 generation and verification. For data of high intrinsic dimension, check
