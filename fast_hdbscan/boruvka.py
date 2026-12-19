@@ -752,9 +752,9 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
             tree, disjoint_set, node_components, components, leaf_queries
         )
         _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
-        # With low-dimensional batches, finite component caps usually make
-        # projection setup and exhaustive checks of the fringe more costly
-        # than the search they save. Keep using any projections already built.
+        # In 5D the projection fringe can require a quadratic number of
+        # checks. On large batches with finite caps, prefer the tree.
+        # Keep the existing policy on small inputs and reuse built filters.
         seed = (
             batched
             and projections is None
@@ -762,7 +762,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
         )
         if (
             projections is None
-            and (not batched or seed)
+            and (not batched or n < 32768 or seed)
             and _use_projections(
                 tree.data.shape[1], n - count, components, lower, upper
             )
