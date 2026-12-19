@@ -81,6 +81,12 @@ In higher dimensions points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
 The default remains ``algorithm="boruvka"``.
 
+Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
+from every MST backend by weight, then by the first and second endpoints
+as stored. This preserves HDBSCAN's existing tie order. Earlier versions
+of PLSCAN sorted by weight alone, so equal-weight edges can now lead to
+different cluster memberships, strengths, or numbers of layers.
+
 The first import of the package will take a while, as numba functions will be compiled for the first time. 
 These functions are cached by default; you can tell numba to ignore the cache by setting the environment variable ``FAST_HDBSCAN_NUMBA_CACHE`` to 'false'.
 

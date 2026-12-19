@@ -19,6 +19,7 @@ from typing import Optional
 
 from .numba_kdtree import kdtree_to_numba, build_kdtree
 from .boruvka import _build_sesqui_tree, parallel_boruvka, parallel_boruvka_sesqui
+from .mst_sort import sort_mst_edges
 from .cluster_trees import (
     mst_to_linkage_tree,
     mst_to_linkage_tree_w_sample_weights,
@@ -670,15 +671,7 @@ def clusters_from_spanning_tree(
     return_selected_clusters=False,
 ):
     n_points = minimum_spanning_tree.shape[0] + 1
-    sorted_mst = minimum_spanning_tree[
-        np.lexsort(
-            (
-                minimum_spanning_tree.T[1],
-                minimum_spanning_tree.T[0],
-                minimum_spanning_tree.T[2],
-            )
-        )
-    ]
+    sorted_mst = sort_mst_edges(minimum_spanning_tree)
 
     if sample_weights is None:
         linkage_tree = mst_to_linkage_tree(sorted_mst)
