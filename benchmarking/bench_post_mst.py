@@ -69,7 +69,7 @@ def benchmark(h, layers, estimator, x, edges, core, args):
         "cluster_tree_from_condensed_tree get_cluster_label_vector "
         "get_point_membership_strength_vector to_numpy_rec_array "
         "extract_leaves _binary_search_for_n_clusters compute_total_persistence "
-        "select_diverse_peaks extract_clusters_by_id build_layer_cluster_tree"
+        "cluster_deaths select_diverse_peaks extract_clusters_by_id build_layer_cluster_tree"
     )
     elapsed = defaultdict(float)
     times = []
@@ -115,7 +115,9 @@ def benchmark(h, layers, estimator, x, edges, core, args):
     if args.fit:
         estimator.fit(x)
         for row in times:
-            row["fit_ms"] = run()
+            start = perf_counter_ns()
+            estimator.fit(x)
+            row["fit_ms"] = (perf_counter_ns() - start) / 1e6
         for key, value in outputs(estimator).items():
             np.testing.assert_array_equal(value, result[key], err_msg=key)
     return result, dict(first_with_sort_ms=first_ms, peak_bytes=peak, times=times)
@@ -141,6 +143,9 @@ def main():
         choices=["eom", "leaf", "plscan", "target"],
         default=["eom", "leaf", "plscan", "target"],
     )
+    p.add_argument(
+        "--algorithm", default="boruvka", help="MST backend for generation and --fit"
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dim", type=int, default=2)
     p.add_argument("--min-samples", type=int, default=5)
@@ -151,6 +156,10 @@ def main():
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--fit", action="store_true")
     args = p.parse_args()
+    if not (args.source / "fast_hdbscan" / "hdbscan.py").is_file():
+        p.error("--source must be a fast_hdbscan source tree")
+    if args.repeats < 1:
+        p.error("--repeats must be positive")
     sys.path.insert(0, str(args.source.resolve()))
     import fast_hdbscan.hdbscan as h
     import fast_hdbscan.layer_clusters as layers
@@ -162,11 +171,13 @@ def main():
     for n in args.n:
         for kind in args.datasets:
             name = f"{kind}-{n}-d{args.dim}-k{args.min_samples}-s{args.seed}"
+            if args.algorithm != "boruvka":
+                name += f"-{args.algorithm}"
             path = (args.save or args.check) / (name + ".npz")
             if args.save:
                 x = dataset(kind, n, args.dim, args.seed)
                 edges, _, core = h.compute_minimum_spanning_tree(
-                    x, min_samples=args.min_samples
+                    x, min_samples=args.min_samples, algorithm=args.algorithm
                 )
                 np.savez(path, x=x, edges=edges, core=core)
             else:
@@ -176,6 +187,7 @@ def main():
                 label = f"{name}-{case}-m{args.min_size}"
                 if case in ("eom", "leaf"):
                     model = h.HDBSCAN(
+                        algorithm=args.algorithm,
                         min_samples=args.min_samples,
                         min_cluster_size=args.min_size,
                         cluster_selection_method=case,
@@ -184,6 +196,7 @@ def main():
                     target = args.target if case == "target" else None
                     label += f"-l{args.max_layers}-b{target}"
                     model = h.PLSCAN(
+                        algorithm=args.algorithm,
                         min_samples=args.min_samples,
                         base_min_cluster_size=args.min_size,
                         max_layers=args.max_layers,
@@ -213,6 +226,7 @@ def main():
                     json.dumps(
                         dict(
                             source=h.__file__,
+                            algorithm=args.algorithm,
                             threads=args.threads,
                             numpy=np.__version__,
                             numba=numba.__version__,
