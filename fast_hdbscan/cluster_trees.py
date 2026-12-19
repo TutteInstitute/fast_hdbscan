@@ -127,78 +127,6 @@ def mst_to_linkage_tree_w_sample_weights(sorted_mst, sample_weights):
     return result
 
 
-@numba.njit(cache=NUMBA_CACHE)
-def bfs_from_hierarchy(hierarchy, bfs_root, num_points):
-    to_process = [bfs_root]
-    result = []
-
-    while to_process:
-        result.extend(to_process)
-        next_to_process = []
-        for n in to_process:
-            if n >= num_points:
-                i = n - num_points
-                next_to_process.append(int(hierarchy[i, 0]))
-                next_to_process.append(int(hierarchy[i, 1]))
-        to_process = next_to_process
-
-    return result
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def emit_point(
-    parents,
-    children,
-    lambdas,
-    sizes,
-    idx,
-    parent_node,
-    point,
-    lambda_value,
-    sample_weights,
-):
-    parents[idx] = parent_node
-    children[idx] = point
-    lambdas[idx] = lambda_value
-    sizes[idx] = sample_weights[point]
-    return idx + 1
-
-
-@numba.njit(cache=NUMBA_CACHE)
-def eliminate_branch(
-    branch_node,
-    parent_node,
-    lambda_value,
-    parents,
-    children,
-    lambdas,
-    sizes,
-    idx,
-    ignore,
-    hierarchy,
-    num_points,
-    sample_weights,
-):
-    if branch_node < num_points:
-        parents[idx] = parent_node
-        children[idx] = branch_node
-        lambdas[idx] = lambda_value
-        sizes[idx] = sample_weights[branch_node]
-        idx += 1
-    else:
-        for sub_node in bfs_from_hierarchy(hierarchy, branch_node, num_points):
-            if sub_node < num_points:
-                children[idx] = sub_node
-                parents[idx] = parent_node
-                lambdas[idx] = lambda_value
-                sizes[idx] = sample_weights[sub_node]
-                idx += 1
-            else:
-                ignore[sub_node] = True
-
-    return idx
-
-
 CondensedTree = namedtuple(
     "CondensedTree", ["parent", "child", "lambda_val", "child_size"]
 )
@@ -224,6 +152,37 @@ def plscan_lambda_value(distance):
     return np.exp(-distance)
 
 
+@numba.njit(inline="always")
+def _emit_point(tree, idx, parent, point, value, weights):
+    tree.parent[idx] = parent
+    tree.child[idx] = point
+    tree.lambda_val[idx] = value
+    tree.child_size[idx] = 1.0 if weights is None else weights[point]
+    return idx + 1
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _emit_branch(tree, idx, parent, branch, value, weights, hierarchy, queue, start):
+    """Emit points in breadth-first order, borrowing the unused queue tail."""
+    n = len(hierarchy) + 1
+    if branch < n:
+        return _emit_point(tree, idx, parent, branch, value, weights)
+
+    queue[start] = branch
+    end = start + 1
+    while start < end:
+        row = queue[start] - n
+        start += 1
+        for j in range(2):
+            child = int(hierarchy[row, j])
+            if child < n:
+                idx = _emit_point(tree, idx, parent, child, value, weights)
+            else:
+                queue[end] = child
+                end += 1
+    return idx
+
+
 @numba.njit(fastmath=True, cache=NUMBA_CACHE)
 def condense_tree(
     hierarchy,
@@ -232,238 +191,117 @@ def condense_tree(
     sample_weights=None,
     lambda_method="hdbscan",
 ):
-    root = 2 * hierarchy.shape[0]
-    num_points = hierarchy.shape[0] + 1
-    next_label = num_points + 1
+    n = len(hierarchy) + 1
+    if n == 1:
+        return empty_condensed_tree()
 
-    node_list = bfs_from_hierarchy(hierarchy, root, num_points)
+    # Each live internal node is queued once. Pruned branches are disjoint
+    # from these nodes, so even the temporary queue fits in n - 1 slots.
+    queue = np.empty(n - 1, dtype=np.intp)
+    labels = np.empty(n - 1, dtype=np.intp)
+    queue[0] = 2 * n - 2
+    labels[0] = n
+    start = 0
+    end = 1
+    next_label = n + 1
 
-    relabel = np.zeros(root + 1, dtype=np.int64)
-    relabel[root] = num_points
-
-    # Each non-root hierarchy node yields at most one cluster row and each
-    # point yields at most one point row, so 3n - 2 rows always suffice.
-    capacity = root + num_points
-    parents = np.ones(capacity, dtype=np.int64)
-    children = np.empty(capacity, dtype=np.int64)
-    lambdas = np.empty(capacity, dtype=np.float32)
-    sizes = np.ones(capacity, dtype=np.float32)
-
-    ignore = np.zeros(
-        root + 1, dtype=np.bool_
-    )  # 'bool' is no longer an attribute of 'numpy'
-
-    # Heavy points (weight >= min_cluster_size) only exist on the weighted path
-    heavy_points = sample_weights is not None
-    if sample_weights is None:
-        sample_weights = np.ones(num_points, dtype=np.float32)
-
+    # At most two new clusters per internal node, plus one row per point.
+    capacity = 3 * n - 2
+    tree = CondensedTree(
+        np.empty(capacity, dtype=np.int64),
+        np.empty(capacity, dtype=np.int64),
+        np.empty(capacity, dtype=np.float32),
+        np.empty(capacity, dtype=np.float32),
+    )
     idx = 0
-
-    for node in node_list:
-        if ignore[node] or node < num_points:
-            continue
-
-        parent_node = relabel[node]
-        l, r, d, _ = hierarchy[node - num_points]
-        left = np.int64(l)
-        right = np.int64(r)
-        lambda_value = (
-            hdbscan_lambda_value(d)
-            if lambda_method == "hdbscan"
-            else plscan_lambda_value(d)
+    reciprocal = lambda_method == "hdbscan"
+    while start < end:
+        row = queue[start] - n
+        parent = labels[start]
+        start += 1
+        left = int(hierarchy[row, 0])
+        right = int(hierarchy[row, 1])
+        d = hierarchy[row, 2]
+        value = hdbscan_lambda_value(d) if reciprocal else plscan_lambda_value(d)
+        left_size = (
+            np.float32(hierarchy[left - n, 3])
+            if left >= n
+            else (np.float32(1.0) if sample_weights is None else sample_weights[left])
+        )
+        right_size = (
+            np.float32(hierarchy[right - n, 3])
+            if right >= n
+            else (np.float32(1.0) if sample_weights is None else sample_weights[right])
         )
 
-        left_count = (
-            np.float32(hierarchy[left - num_points, 3])
-            if left >= num_points
-            else sample_weights[left]
-        )
-        right_count = (
-            np.float32(hierarchy[right - num_points, 3])
-            if right >= num_points
-            else sample_weights[right]
-        )
+        # A singleton on the left falls out when its sibling survives,
+        # including a pair of heavy points on the weighted path.
+        keep_left = left_size >= min_cluster_size
+        keep_right = right_size >= min_cluster_size
+        if left < n and keep_right:
+            keep_left = False
 
-        # The logic here is in a strange order, but it has non-trivial performance gains ...
-        # The most common case by far is a singleton on the left; and cluster on the right take care of this separately
-        if left < num_points and right_count >= min_cluster_size:
-            if heavy_points and right < num_points:
-                idx = emit_point(
-                    parents,
-                    children,
-                    lambdas,
-                    sizes,
-                    idx,
-                    parent_node,
-                    right,
-                    np.inf,
-                    sample_weights,
-                )
+        if keep_left and keep_right:
+            split = not (left_size > max_cluster_size and right_size > max_cluster_size)
+            for child, size in ((left, left_size), (right, right_size)):
+                label = parent
+                if split:
+                    label = next_label
+                    next_label += 1
+                    tree.parent[idx] = parent
+                    tree.child[idx] = label
+                    tree.lambda_val[idx] = value
+                    tree.child_size[idx] = size
+                    idx += 1
+                if child >= n:
+                    queue[end] = child
+                    labels[end] = label
+                    end += 1
+                elif sample_weights is not None:
+                    idx = _emit_point(tree, idx, label, child, np.inf, sample_weights)
+        elif keep_left or keep_right:
+            survivor = left if keep_left else right
+            dropped = right if keep_left else left
+            if survivor >= n:
+                queue[end] = survivor
+                labels[end] = parent
+                end += 1
+            elif sample_weights is not None:
+                idx = _emit_point(tree, idx, parent, survivor, np.inf, sample_weights)
+            if dropped < n:
+                idx = _emit_point(tree, idx, parent, dropped, value, sample_weights)
             else:
-                relabel[right] = parent_node
-            idx = emit_point(
-                parents,
-                children,
-                lambdas,
-                sizes,
-                idx,
-                parent_node,
-                left,
-                lambda_value,
-                sample_weights,
-            )
-        # Next most common is a small left cluster and a large right cluster: relabel the right node; eliminate the left branch
-        elif left_count < min_cluster_size and right_count >= min_cluster_size:
-            if heavy_points and right < num_points:
-                idx = emit_point(
-                    parents,
-                    children,
-                    lambdas,
-                    sizes,
+                idx = _emit_branch(
+                    tree,
                     idx,
-                    parent_node,
-                    right,
-                    np.inf,
+                    parent,
+                    dropped,
+                    value,
                     sample_weights,
+                    hierarchy,
+                    queue,
+                    end,
                 )
-            else:
-                relabel[right] = parent_node
-            idx = eliminate_branch(
-                left,
-                parent_node,
-                lambda_value,
-                parents,
-                children,
-                lambdas,
-                sizes,
-                idx,
-                ignore,
-                hierarchy,
-                num_points,
-                sample_weights,
-            )
-        # Then we have a large left cluster and a small right cluster: relabel the left node; eliminate the right branch
-        elif left_count >= min_cluster_size and right_count < min_cluster_size:
-            if heavy_points and left < num_points:
-                idx = emit_point(
-                    parents,
-                    children,
-                    lambdas,
-                    sizes,
-                    idx,
-                    parent_node,
-                    left,
-                    np.inf,
-                    sample_weights,
-                )
-            else:
-                relabel[left] = parent_node
-            idx = eliminate_branch(
-                right,
-                parent_node,
-                lambda_value,
-                parents,
-                children,
-                lambdas,
-                sizes,
-                idx,
-                ignore,
-                hierarchy,
-                num_points,
-                sample_weights,
-            )
-        # If both clusters are small then eliminate all branches
-        elif left_count < min_cluster_size and right_count < min_cluster_size:
-            idx = eliminate_branch(
-                left,
-                parent_node,
-                lambda_value,
-                parents,
-                children,
-                lambdas,
-                sizes,
-                idx,
-                ignore,
-                hierarchy,
-                num_points,
-                sample_weights,
-            )
-            idx = eliminate_branch(
-                right,
-                parent_node,
-                lambda_value,
-                parents,
-                children,
-                lambdas,
-                sizes,
-                idx,
-                ignore,
-                hierarchy,
-                num_points,
-                sample_weights,
-            )
-        # If both clusters are too large then relabel both
-        elif left_count > max_cluster_size and right_count > max_cluster_size:
-            for node_ in (left, right):
-                if heavy_points and node_ < num_points:
-                    idx = emit_point(
-                        parents,
-                        children,
-                        lambdas,
-                        sizes,
-                        idx,
-                        parent_node,
-                        node_,
-                        np.inf,
-                        sample_weights,
-                    )
-                else:
-                    relabel[node_] = parent_node
         else:
-            relabel[left] = next_label
-
-            parents[idx] = parent_node
-            children[idx] = next_label
-            lambdas[idx] = lambda_value
-            sizes[idx] = left_count
-            next_label += 1
-            idx += 1
-            if heavy_points and left < num_points:
-                idx = emit_point(
-                    parents,
-                    children,
-                    lambdas,
-                    sizes,
+            for child in (left, right):
+                idx = _emit_branch(
+                    tree,
                     idx,
-                    next_label - 1,
-                    left,
-                    np.inf,
+                    parent,
+                    child,
+                    value,
                     sample_weights,
+                    hierarchy,
+                    queue,
+                    end,
                 )
 
-            relabel[right] = next_label
-
-            parents[idx] = parent_node
-            children[idx] = next_label
-            lambdas[idx] = lambda_value
-            sizes[idx] = right_count
-            next_label += 1
-            idx += 1
-            if heavy_points and right < num_points:
-                idx = emit_point(
-                    parents,
-                    children,
-                    lambdas,
-                    sizes,
-                    idx,
-                    next_label - 1,
-                    right,
-                    np.inf,
-                    sample_weights,
-                )
-
-    return CondensedTree(parents[:idx], children[:idx], lambdas[:idx], sizes[:idx])
+    return CondensedTree(
+        tree.parent[:idx],
+        tree.child[:idx],
+        tree.lambda_val[:idx],
+        tree.child_size[:idx],
+    )
 
 
 @numba.njit(cache=NUMBA_CACHE)
