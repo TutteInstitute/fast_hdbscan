@@ -440,8 +440,17 @@ def build_cluster_layers(
     )
 
 
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _order_layers(labels, start, orders):
+    for i in numba.prange(len(orders)):
+        if start + i < len(labels):
+            order = np.argsort(labels[start + i])
+            for j in range(len(order)):
+                orders[i, j] = order[j]
+
+
 @numba.njit(cache=NUMBA_CACHE)
-def _build_cluster_tree(labels: np.ndarray) -> List[Tuple[int, int, int, int]]:
+def _build_cluster_tree(labels, batch_size=0) -> List[Tuple[int, int, int, int]]:
     mapping = [(-1, -1, -1, -1) for _ in range(0)]
     n_layers = len(labels)
     remaining = np.empty(n_layers, dtype=np.intp)
@@ -449,23 +458,32 @@ def _build_cluster_tree(labels: np.ndarray) -> List[Tuple[int, int, int, int]]:
         remaining[layer] = labels[layer].max() + 1
     found = [np.zeros(count, dtype=np.bool_) for count in remaining]
 
+    orders = np.empty((batch_size, len(labels[0])), dtype=np.intp)
     for upper in range(1, n_layers):
         # A child attaches to the first overlapping parent in the nearest
         # coarser layer. Reuse the exact argsort order for all lower layers
         # so children within each parent retain their original ordering.
-        order = np.argsort(labels[upper])
+        upper_labels = labels[upper]
+        if batch_size:
+            slot = (upper - 1) % batch_size
+            if slot == 0:
+                _order_layers(labels, upper, orders)
+            order = orders[slot]
+        else:
+            order = np.argsort(upper_labels)
         start = 0
-        while start < len(order) and labels[upper, order[start]] < 0:
+        while start < len(order) and upper_labels[order[start]] < 0:
             start += 1
         for lower in range(upper - 1, -1, -1):
             if remaining[lower] == 0:
                 continue
+            lower_labels = labels[lower]
             seen = found[lower]
             for i in range(start, len(order)):
                 point = order[i]
-                child = labels[lower, point]
+                child = lower_labels[point]
                 if child >= 0 and not seen[child]:
-                    mapping.append((upper, labels[upper, point], lower, child))
+                    mapping.append((upper, upper_labels[point], lower, child))
                     seen[child] = True
                     remaining[lower] -= 1
                     if remaining[lower] == 0:
@@ -496,7 +514,13 @@ def build_layer_cluster_tree(
         and the values are lists of tuples representing the child clusters (layer, cluster index).
     """
     result: ClusterTree = {}
-    raw_mapping = _build_cluster_tree(np.vstack(labels))
+    # Sort independent layers in small batches. Pass references rather
+    # than stacking a second copy of the point labels alongside the orders.
+    if len(labels) >= 3 and len(labels[0]) >= 10000 and numba.get_num_threads() > 1:
+        batch = min(len(labels) - 1, numba.get_num_threads(), 4)
+        raw_mapping = _build_cluster_tree(numba.typed.List(labels), batch)
+    else:
+        raw_mapping = _build_cluster_tree(np.vstack(labels))
     for parent_layer, parent_cluster, child_layer, child_cluster in raw_mapping:
         parent_name = (parent_layer, parent_cluster)
         if parent_name in result:
