@@ -6,6 +6,7 @@ from scipy.sparse import csr_matrix
 from sklearn.datasets import make_blobs
 
 from fast_hdbscan import HDBSCAN, PLSCAN, approximate_predict, fast_hdbscan
+from fast_hdbscan.boruvka import _search_batches
 from fast_hdbscan.boruvka_sesqui import _node_min_cores, _search_leaves
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
@@ -54,6 +55,60 @@ def test_mixed_leaf_bounds_and_cached_targets():
     hit = active & (best < caps)
     np.testing.assert_array_equal(targets >= 0, hit | cached)
     np.testing.assert_array_equal(graph[hit, targets[hit]], best[hit])
+
+
+@pytest.mark.parametrize("dim", [2, 4, 5])
+def test_batch_bounds_survive_merges(dim):
+    # Multiple worker blocks, homogeneous siblings, mixed leaves, and two
+    # components that collide in the block's cache of recent winners.
+    rng = np.random.default_rng(13)
+    n = 521
+    x = rng.integers(0, 40, (n, dim)).astype(np.float32)
+    tree = build_kdtree(x, leaf_size=3)
+    core = rng.integers(0, 80, n).astype(np.float32)
+    minima = _node_min_cores(tree, core)
+    distances = ((x[:, None] - x[None, :]) ** 2).sum(axis=2)
+    graph = np.maximum(distances, np.maximum.outer(core, core))
+    components = np.arange(n, dtype=np.int32) % 2 + 1
+    components[tree.idx_array[: n // 4]] = 0
+    components[tree.idx_array[n // 4 : n // 2]] = 256
+    lower = core.copy()
+    targets = np.full(n, -1, np.int32)
+    for step in range(2):
+        if step:
+            components[components == 256] = 0
+            components[components == 2] = 1
+        nodes = np.full(len(tree.is_leaf), -1, np.int32)
+        for node in range(len(nodes)):
+            rows = tree.idx_array[tree.idx_start[node] : tree.idx_end[node]]
+            if np.all(components[rows] == components[rows[0]]):
+                nodes[node] = components[rows[0]]
+
+        outside = np.where(components[:, None] != components[None, :], graph, np.inf)
+        best = outside.min(axis=1)
+        # Preserve still-external targets and their contribution to both caps.
+        hits = np.flatnonzero(targets >= 0)
+        internal = components[targets[hits]] == components[hits]
+        targets[hits[internal]] = -1
+        cached = np.flatnonzero(targets >= 0)
+        if step:
+            assert internal.any() and cached.size > 0
+        previous = targets[cached].copy()
+        upper = np.full(n, np.inf, np.float32)
+        np.minimum.at(upper, components[cached], lower[cached])
+        np.minimum.at(upper, components[previous], lower[cached])
+        before = lower.copy()
+        _search_batches(tree, components, nodes, core, minima, targets, lower, upper)
+        np.testing.assert_array_equal(targets[cached], previous)
+        assert np.all((before <= lower) & (lower <= best))
+        hit = targets >= 0
+        np.testing.assert_array_equal(outside[hit, targets[hit]], best[hit])
+        np.testing.assert_array_equal(lower[hit], best[hit])
+        for c in np.unique(components):
+            group = components == c
+            optimum = best[group].min()
+            assert np.all(lower[group] >= optimum)
+            assert min(upper[c], lower[group & hit].min(initial=np.inf)) == optimum
 
 
 def test_leaf_minima_reach_compiled_parallel_search():

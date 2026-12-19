@@ -5,7 +5,7 @@ from collections import namedtuple
 import numba
 import numpy as np
 
-from .boruvka_sesqui import _node_min_cores, _search_leaves
+from .boruvka_sesqui import _node_min_cores, _query_batch, _search_leaves
 from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
@@ -399,6 +399,44 @@ def _nearest_external(tree, i, components, node_components, core, limit, stack, 
     return best, limit
 
 
+@numba.njit(inline="always", cache=NUMBA_CACHE)
+def _query_points(
+    tree,
+    components,
+    node_components,
+    core,
+    targets,
+    lower,
+    upper,
+    start,
+    end,
+    stack,
+    bounds,
+    recent,
+):
+    for pos in range(start, end):
+        i = tree.idx_array[pos]
+        c = components[i]
+        cap = upper[c]
+        if lower[i] >= cap:
+            continue
+        slot = c % len(recent)
+        prev = recent[slot]
+        if prev >= 0 and components[prev] == c:
+            cap = min(cap, lower[prev])
+            if lower[i] >= cap:
+                continue
+        j, d = _nearest_external(
+            tree, i, components, node_components, core, cap, stack, bounds
+        )
+        # A bounded search without a hit proves every external edge
+        # weighs at least cap. Keep that information for later rounds.
+        lower[i] = d
+        targets[i] = j
+        if j >= 0:
+            recent[slot] = i
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
 def _search(tree, components, node_components, core, targets, lower, upper):
     # Each block owns its point results and a small cache of tighter bounds.
@@ -409,26 +447,84 @@ def _search(tree, components, node_components, core, targets, lower, upper):
         bounds = np.empty(_STACK_SIZE, np.float32)
         recent = np.full(256, -1, np.int32)
         start = batch * block
-        for pos in range(start, min(start + block, len(core))):
-            i = tree.idx_array[pos]
-            c = components[i]
-            cap = upper[c]
-            if lower[i] >= cap:
+        _query_points(
+            tree,
+            components,
+            node_components,
+            core,
+            targets,
+            lower,
+            upper,
+            start,
+            min(start + block, len(core)),
+            stack,
+            bounds,
+            recent,
+        )
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _search_batches(
+    tree, components, node_components, core, minima, targets, lower, upper
+):
+    """Share a shrinking radius across nearby points of one component."""
+    block = 64
+    first = len(node_components) // 2
+    for batch in numba.prange((len(node_components) - first + block - 1) // block):
+        stack = np.empty(_STACK_SIZE, np.int32)
+        bounds = np.empty(_STACK_SIZE, np.float32)
+        recent = np.full(256, -1, np.int32)
+        start = first + batch * block
+        for leaf in range(start, min(start + block, len(node_components))):
+            c = node_components[leaf]
+            if c < 0:
+                _query_points(
+                    tree,
+                    components,
+                    node_components,
+                    core,
+                    targets,
+                    lower,
+                    upper,
+                    tree.idx_start[leaf],
+                    tree.idx_end[leaf],
+                    stack,
+                    bounds,
+                    recent,
+                )
                 continue
+
+            # The smaller leaves in 1-3D can be paired. Siblings are always
+            # in the same even-sized block, so only the left one does work.
+            query = leaf
+            if (
+                tree.data.shape[1] <= 3
+                and leaf > 0
+                and node_components[(leaf - 1) // 2] == c
+            ):
+                if leaf % 2 == 0:
+                    continue
+                query = (leaf - 1) // 2
+
+            cap = upper[c]
             slot = c % len(recent)
             prev = recent[slot]
             if prev >= 0 and components[prev] == c:
                 cap = min(cap, lower[prev])
-                if lower[i] >= cap:
-                    continue
-            j, d = _nearest_external(
-                tree, i, components, node_components, core, cap, stack, bounds
+            i = _query_batch(
+                tree,
+                query,
+                components,
+                node_components,
+                core,
+                minima,
+                targets,
+                lower,
+                cap,
+                stack,
+                bounds,
             )
-            # A bounded search without a hit proves every external edge
-            # weighs at least cap. Keep that information for later rounds.
-            lower[i] = d
-            targets[i] = j
-            if j >= 0:
+            if i >= 0:
                 recent[slot] = i
 
 
@@ -571,7 +667,13 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
             projections = _component_projections(tree.data, components, n - count, core)
         if projections is not None:
             _prune_by_projection(tree, components, core, lower, upper, projections)
-        if leaf_queries:
+        # In higher dimensions the larger boxes admit too many pairs.
+        # Keep independent point radii in the shared traversal there.
+        if leaf_queries and tree.data.shape[1] <= 5:
+            _search_batches(
+                tree, components, node_components, core, minima, targets, lower, upper
+            )
+        elif leaf_queries:
             _search_leaves(
                 tree, components, node_components, core, minima, targets, lower, upper
             )

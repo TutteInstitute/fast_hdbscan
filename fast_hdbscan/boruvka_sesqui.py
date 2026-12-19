@@ -37,6 +37,93 @@ def _box_gap(bounds, a, b):
     return result
 
 
+@numba.njit(inline="always", cache=NUMBA_CACHE)
+def _batch_bound(tree, query, node, node_components, minima):
+    if node_components[node] == node_components[query]:
+        return np.float32(np.inf)
+    return max(minima[node], _box_gap(tree.node_bounds, query, node))
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_batch(
+    tree,
+    query,
+    components,
+    node_components,
+    core,
+    minima,
+    targets,
+    lower,
+    cap,
+    stack,
+    bounds,
+):
+    """Find one cheapest outgoing edge for a single-component query box."""
+    start, end = tree.idx_start[query], tree.idx_end[query]
+    for pos in range(start, end):
+        if lower[tree.idx_array[pos]] < cap:
+            break
+    else:
+        return -1
+
+    component = node_components[query]
+    source = target = -1
+    node = size = 0
+    while True:
+        if tree.is_leaf[node]:
+            # One reference point can be rejected for the entire batch.
+            for pos in range(tree.idx_start[node], tree.idx_end[node]):
+                j = tree.idx_array[pos]
+                if components[j] == component or core[j] >= cap:
+                    continue
+                point = tree.data[j]
+                if (
+                    point_to_node_lower_bound_rdist(
+                        tree.node_bounds[0, query], tree.node_bounds[1, query], point
+                    )
+                    >= cap
+                ):
+                    continue
+                for row in range(start, end):
+                    i = tree.idx_array[row]
+                    if lower[i] >= cap:
+                        continue
+                    weight = max(rdist(tree.data[i], point), core[i], core[j])
+                    if weight < cap:
+                        source, target, cap = i, j, weight
+        else:
+            left = 2 * node + 1
+            right = left + 1
+            dl = _batch_bound(tree, query, left, node_components, minima)
+            dr = _batch_bound(tree, query, right, node_components, minima)
+            if dl > dr:
+                left, right = right, left
+                dl, dr = dr, dl
+            if dr < cap:
+                stack[size], bounds[size] = right, dr
+                size += 1
+            if dl < cap:
+                node = left
+                continue
+        while size:
+            size -= 1
+            if bounds[size] < cap:
+                node = stack[size]
+                break
+        else:
+            break
+
+    # Only the winner has a certified target. Every other point now has
+    # a lower bound of at least cap, including when the whole batch missed.
+    # Previously cached edges have lower[i] >= the original component cap.
+    for row in range(start, end):
+        i = tree.idx_array[row]
+        lower[i] = max(lower[i], cap)
+    if source >= 0:
+        targets[source] = target
+    return source
+
+
 @numba.njit(cache=NUMBA_CACHE)
 def _query_leaf(
     tree, leaf, components, node_components, core, minima, targets, lower, upper
