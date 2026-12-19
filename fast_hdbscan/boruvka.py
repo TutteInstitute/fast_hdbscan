@@ -64,9 +64,22 @@ def initialize_boruvka_from_knn(
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def update_component_vectors(tree, disjoint_set, node_components, point_components):
-    for i in range(len(point_components)):
-        point_components[i] = ds_find(disjoint_set, i)
+def update_component_vectors(
+    tree, disjoint_set, node_components, point_components, reuse=False
+):
+    if reuse:
+        # The previous partition starts at singletons. Each old representative
+        # still represents itself in point_components until this pass finishes.
+        # Resolve its new root once, including chains of unions in one round.
+        parent = disjoint_set.parent
+        for i in range(len(point_components)):
+            if point_components[i] == i:
+                parent[i] = ds_find(disjoint_set, i)
+        for i in range(len(point_components)):
+            point_components[i] = parent[point_components[i]]
+    else:
+        for i in range(len(point_components)):
+            point_components[i] = ds_find(disjoint_set, i)
 
     # Components only merge. A homogeneous subtree stays homogeneous.
     for node in range(len(node_components) - 1, -1, -1):
@@ -463,9 +476,45 @@ def _search(tree, components, node_components, core, targets, lower, upper):
         )
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _needs_batch_bounds(count, components, upper):
+    # Early rounds are mostly mixed leaves. A second pass pays off late,
+    # when a whole cluster can be missing a cached outgoing edge.
+    if count > 64:
+        return False
+    for c in components:
+        if upper[c] == np.inf:
+            return True
+    return False
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _propagate_bounds(tree, components, node_components, targets, lower, upper):
+    """Reduce certified mixed-leaf edges after all their writers have finished."""
+    for leaf in range(len(node_components) // 2, len(node_components)):
+        if node_components[leaf] >= 0:
+            continue
+        for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
+            i = tree.idx_array[pos]
+            j = targets[i]
+            if j >= 0:
+                a, b = components[i], components[j]
+                upper[a] = min(upper[a], lower[i])
+                upper[b] = min(upper[b], lower[i])
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
-def _search_batches(
-    tree, components, node_components, core, minima, targets, lower, upper
+def _search_batch_pass(
+    tree,
+    components,
+    node_components,
+    core,
+    minima,
+    targets,
+    lower,
+    upper,
+    mixed,
+    homogeneous,
 ):
     """Share a shrinking radius across nearby points of one component."""
     block = 64
@@ -478,6 +527,8 @@ def _search_batches(
         for leaf in range(start, min(start + block, len(node_components))):
             c = node_components[leaf]
             if c < 0:
+                if not mixed:
+                    continue
                 _query_points(
                     tree,
                     components,
@@ -492,6 +543,8 @@ def _search_batches(
                     bounds,
                     recent,
                 )
+                continue
+            if not homogeneous:
                 continue
 
             # The smaller leaves in 1-3D can be paired. Siblings are always
@@ -526,6 +579,41 @@ def _search_batches(
             )
             if i >= 0:
                 recent[slot] = i
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _search_batches(
+    tree, components, node_components, core, minima, targets, lower, upper, split=False
+):
+    # Mixed leaves straddle component boundaries. Search them first when
+    # their edges can seed missing caps for entire homogeneous subtrees.
+    # Both passes read frozen caps and write disjoint sets of source rows.
+    if split:
+        _search_batch_pass(
+            tree,
+            components,
+            node_components,
+            core,
+            minima,
+            targets,
+            lower,
+            upper,
+            True,
+            False,
+        )
+        _propagate_bounds(tree, components, node_components, targets, lower, upper)
+    _search_batch_pass(
+        tree,
+        components,
+        node_components,
+        core,
+        minima,
+        targets,
+        lower,
+        upper,
+        not split,
+        True,
+    )
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -647,7 +735,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
         neighbors, distances, core, disjoint_set, euclidean, edges
     )
     count = len(initial_edges)
-    components = np.empty(n, dtype=np.int32)
+    components = np.arange(n, dtype=np.int32) if leaf_queries else np.empty(n, np.int32)
     node_components = np.full(tree.idx_start.size, -1, dtype=np.int32)
     best = np.empty(n, dtype=np.int32)
     # At k=1 the returned cores are zero, but the nearest other point
@@ -656,22 +744,45 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     targets = np.full(n, -1, dtype=np.int32)
     upper = np.empty(n, dtype=np.float32)
     projections = None
+    batched = leaf_queries and tree.data.shape[1] <= 5
     # Keep the array passed into the parallel kernel a concrete Numba type.
     minima = _node_min_cores(tree, core) if leaf_queries else np.empty(0, np.float32)
     while count < n - 1:
-        update_component_vectors(tree, disjoint_set, node_components, components)
+        update_component_vectors(
+            tree, disjoint_set, node_components, components, leaf_queries
+        )
         _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
-        if projections is None and _use_projections(
-            tree.data.shape[1], n - count, components, lower, upper
+        # With low-dimensional batches, finite component caps usually make
+        # projection setup and exhaustive checks of the fringe more costly
+        # than the search they save. Keep using any projections already built.
+        seed = (
+            batched
+            and projections is None
+            and _needs_batch_bounds(n - count, components, upper)
+        )
+        if (
+            projections is None
+            and (not batched or seed)
+            and _use_projections(
+                tree.data.shape[1], n - count, components, lower, upper
+            )
         ):
             projections = _component_projections(tree.data, components, n - count, core)
         if projections is not None:
             _prune_by_projection(tree, components, core, lower, upper, projections)
         # In higher dimensions the larger boxes admit too many pairs.
         # Keep independent point radii in the shared traversal there.
-        if leaf_queries and tree.data.shape[1] <= 5:
+        if batched:
             _search_batches(
-                tree, components, node_components, core, minima, targets, lower, upper
+                tree,
+                components,
+                node_components,
+                core,
+                minima,
+                targets,
+                lower,
+                upper,
+                seed and projections is None,
             )
         elif leaf_queries:
             _search_leaves(
@@ -727,5 +838,5 @@ def parallel_boruvka_sesqui(
     sample_weights=np.zeros(1, dtype=np.float32),
     reproducible=False,
 ):
-    """Exact Borůvka using one independent search per query leaf."""
+    """Exact Borůvka using leaf queries with deterministic component bounds."""
     return _boruvka_mst(tree, min_samples, sample_weights, True)

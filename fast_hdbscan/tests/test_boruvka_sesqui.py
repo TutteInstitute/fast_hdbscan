@@ -57,8 +57,33 @@ def test_mixed_leaf_bounds_and_cached_targets():
     np.testing.assert_array_equal(graph[hit, targets[hit]], best[hit])
 
 
+def test_mixed_leaf_propagates_incoming_bound_across_blocks():
+    # The final leaf is the only mixed one. The first 127 leaves belong to
+    # component 0, which can use the incoming edge from component 1 even in
+    # another worker block. Equality cannot yield a strictly better edge.
+    n = 512
+    x = np.arange(n, dtype=np.float32)[:, None]
+    x[-3:] += 10
+    tree = build_kdtree(x, leaf_size=3)
+    components = np.zeros(n, np.int32)
+    components[-4:] = [1, 2, 2, 2]
+    nodes = np.zeros(len(tree.is_leaf), np.int32)
+    nodes[tree.idx_end == n] = -1
+    core = np.zeros(n, np.float32)
+    minima = _node_min_cores(tree, core)
+    targets = np.full(n, -1, np.int32)
+    lower = core.copy()
+    upper = np.full(3, np.inf, np.float32)
+    _search_batches(tree, components, nodes, core, minima, targets, lower, upper, True)
+    np.testing.assert_array_equal(upper, [1, 1, 121])
+    assert targets[-4] == n - 5
+    assert np.all(targets[:-4] == -1)
+    assert np.all(lower[:-4] == 1)
+
+
+@pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("dim", [2, 4, 5])
-def test_batch_bounds_survive_merges(dim):
+def test_batch_bounds_survive_merges(dim, split):
     # Multiple worker blocks, homogeneous siblings, mixed leaves, and two
     # components that collide in the block's cache of recent winners.
     rng = np.random.default_rng(13)
@@ -98,7 +123,9 @@ def test_batch_bounds_survive_merges(dim):
         np.minimum.at(upper, components[cached], lower[cached])
         np.minimum.at(upper, components[previous], lower[cached])
         before = lower.copy()
-        _search_batches(tree, components, nodes, core, minima, targets, lower, upper)
+        _search_batches(
+            tree, components, nodes, core, minima, targets, lower, upper, split
+        )
         np.testing.assert_array_equal(targets[cached], previous)
         assert np.all((before <= lower) & (lower <= best))
         hit = targets >= 0
