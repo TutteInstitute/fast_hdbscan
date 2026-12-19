@@ -5,7 +5,8 @@ Run twice from the same directory with separate source trees and Numba caches:
     python benchmarking/bench_post_mst.py --check refs --output new.json
 
 Use --fit for independent end-to-end timings. The first call includes any JIT
-compilation/cache loading. Peak traced allocations are measured separately.
+compilation/cache loading. Use --trace-jit to list newly compiled functions
+on that call. Peak traced allocations are measured separately.
 """
 import argparse
 from collections import defaultdict
@@ -52,16 +53,6 @@ def outputs(model):
     return result
 
 
-def timed(function, elapsed):
-    def call(*args, **kwargs):
-        start = perf_counter_ns()
-        result = function(*args, **kwargs)
-        elapsed[function.__name__] += (perf_counter_ns() - start) / 1e6
-        return result
-
-    return call
-
-
 def benchmark(h, layers, estimator, x, edges, core, args):
     module = layers if isinstance(estimator, h.PLSCAN) else h
     names = (
@@ -73,6 +64,24 @@ def benchmark(h, layers, estimator, x, edges, core, args):
     )
     elapsed = defaultdict(float)
     times = []
+    timing = False
+
+    def timed(function):
+        def call(*a, **kw):
+            nonlocal timing
+            # A search or layer extraction may invoke other timed kernels.
+            # Charge these calls to the enclosing stage only.
+            if timing:
+                return function(*a, **kw)
+            timing = True
+            start = perf_counter_ns()
+            try:
+                return function(*a, **kw)
+            finally:
+                elapsed[function.__name__] += (perf_counter_ns() - start) / 1e6
+                timing = False
+
+        return call
 
     def run():
         # PLSCAN normalizes weights in place. Reset before starting the clock.
@@ -89,7 +98,18 @@ def benchmark(h, layers, estimator, x, edges, core, args):
             )
         )
         # Warm with the actual sort, including PLSCAN's normalization.
-        first_ms = run()
+        if args.trace_jit:
+            from numba.core.event import install_recorder
+
+            with install_recorder("numba:compile") as events:
+                first_ms = run()
+            compiled = [
+                event.data["dispatcher"].py_func.__qualname__
+                for _, event in events.buffer
+                if event.is_start
+            ]
+        else:
+            first_ms = run()
         ordered = module.sort_mst_edges(work)
         stack.enter_context(patch.object(module, "sort_mst_edges", lambda e: ordered))
         run()
@@ -105,7 +125,7 @@ def benchmark(h, layers, estimator, x, edges, core, args):
             for name in names.split():
                 if hasattr(mod, name):
                     fn = getattr(mod, name)
-                    stack.enter_context(patch.object(mod, name, timed(fn, elapsed)))
+                    stack.enter_context(patch.object(mod, name, timed(fn)))
         for row in times:
             elapsed.clear()
             run()
@@ -120,7 +140,10 @@ def benchmark(h, layers, estimator, x, edges, core, args):
             row["fit_ms"] = (perf_counter_ns() - start) / 1e6
         for key, value in outputs(estimator).items():
             np.testing.assert_array_equal(value, result[key], err_msg=key)
-    return result, dict(first_with_sort_ms=first_ms, peak_bytes=peak, times=times)
+    row = dict(first_with_sort_ms=first_ms, peak_bytes=peak, times=times)
+    if args.trace_jit:
+        row["compiled_functions"] = compiled
+    return result, row
 
 
 def main():
@@ -155,6 +178,11 @@ def main():
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--fit", action="store_true")
+    p.add_argument(
+        "--trace-jit",
+        action="store_true",
+        help="Record compilation events on the first fit",
+    )
     args = p.parse_args()
     if not (args.source / "fast_hdbscan" / "hdbscan.py").is_file():
         p.error("--source must be a fast_hdbscan source tree")
@@ -214,6 +242,14 @@ def main():
                             )
                 row["layers"] = len(getattr(model, "cluster_layers_", []))
                 results[label] = row
+                if args.trace_jit:
+                    print(
+                        label,
+                        "first fit (ms)",
+                        round(row["first_with_sort_ms"], 2),
+                        "compile events",
+                        len(row["compiled_functions"]),
+                    )
                 print(
                     label,
                     {

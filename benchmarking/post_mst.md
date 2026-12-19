@@ -38,6 +38,54 @@ PLSCAN increased from 1.31 s to 1.78 s on that first call. These are single
 observations that include compilation and edge sorting. They depend on the
 order in which the functions are first invoked.
 
+### Reusing compiled PLSCAN functions
+
+A follow-up run compared `ca9c327` against the changes that share compilation
+between PLSCAN modes. Each revision ran in a fresh process twice on the same
+50,000 normal points with four threads, first with an empty downstream cache,
+then with that cache populated. Each process ran EOM, leaf, default PLSCAN
+and requested-count PLSCAN in order. These single first-call measurements
+include sorting the supplied MST and exclude package import and MST construction.
+
+| First call in this sequence | Empty cache before | Empty cache after | Populated cache before | Populated cache after |
+| --- | ---: | ---: | ---: | ---: |
+| Default PLSCAN | 4.77 s | 2.85 s | 142 ms | 27 ms |
+| PLSCAN, `base_n_clusters=100` | 1.82 s | 0.14 s | 16 ms | 9 ms |
+
+The requested-count search uses the same compiled tree operations as default
+PLSCAN. In this sequence only the leaf histogram needed a new kernel. Layer
+ordering now uses array batches, eliminating typed-list helpers that used to
+compile in every process. NumPy supplies the unique birth sizes for persistence.
+Both PLSCAN modes recorded zero compilation events in the second process.
+
+Order matters. When requested-count PLSCAN ran first, its downstream startup
+took 5.17 s with an empty downstream cache and 36 ms with a populated
+cache. This separate run used a cached edge sort.
+
+On one million normal points, each layer now skips its sorted noise points
+once before matching children. Across nine warm runs with four threads,
+median layer-tree time decreased from 140 to 124 ms. Default PLSCAN's
+downstream time decreased from 262 to 243 ms and requested-count PLSCAN
+from 126 to 114 ms. Peak traced allocations for the default fit increased
+from 185.9 to 187.3 MB. On 1,000 points the Python search adds some warm
+overhead. Requested-count PLSCAN went from 0.15 to 0.17 ms on blobs and
+from 0.22 to 0.25 ms on normal data.
+
+Caching is enabled by default. If the default cache location is ephemeral,
+set `NUMBA_CACHE_DIR` to a persistent writable directory and leave
+`FAST_HDBSCAN_NUMBA_CACHE` enabled. To inspect reuse, run the following loop
+after saving the 50,000-point references below.
+The JSON records `first_with_sort_ms` and the function names in
+`compiled_functions` for each first call.
+
+```sh
+for run in first second; do
+  NUMBA_CACHE_DIR="$out/jit-trace" python benchmarking/bench_post_mst.py \
+    --check "$out/refs" --output "$out/$run.json" --trace-jit \
+    --n 50000 --datasets normal --threads 4
+done
+```
+
 ## One million normal points on one thread
 
 These figures use three warm runs with the same generator and parameters.
