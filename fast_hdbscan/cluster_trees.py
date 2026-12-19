@@ -11,6 +11,7 @@ from numba.types import int64, ListType
 
 int64_list_type = ListType(int64)
 
+
 @numba.njit(inline="always")
 def _linkage_root(parent, point):
     # Negative entries encode component cardinalities. Halve the path on
@@ -38,8 +39,14 @@ def _linkage_tree(sorted_mst, sample_weights):
         weights = np.concatenate((sample_weights, np.empty(0, dtype=np.float32)))
 
     for i in range(n - 1):
-        a = _linkage_root(parent, int(sorted_mst[i, 0]))
-        b = _linkage_root(parent, int(sorted_mst[i, 1]))
+        left = int(sorted_mst[i, 0])
+        right = int(sorted_mst[i, 1])
+        if left < 0 or left >= n or right < 0 or right >= n:
+            raise ValueError("MST endpoint outside the range of sample indices")
+        a = _linkage_root(parent, left)
+        b = _linkage_root(parent, right)
+        if a == b:
+            raise ValueError("MST contains a cycle")
         if parent[a] > parent[b]:
             a, b = b, a
         parent[a] += parent[b]
@@ -144,8 +151,11 @@ def condense_tree(
     end = 1
     next_label = n + 1
 
-    # At most two new clusters per internal node, plus one row per point.
-    capacity = 3 * n - 2
+    # With unit weights and a threshold above one, only non-root internal
+    # nodes can start clusters. Otherwise even points can start clusters.
+    capacity = (
+        2 * n - 2 if sample_weights is None and min_cluster_size > 1 else 3 * n - 2
+    )
     tree = CondensedTree(
         np.empty(capacity, dtype=np.int64),
         np.empty(capacity, dtype=np.int64),
@@ -598,7 +608,9 @@ def extract_eom_clusters(
         return np.empty(0, dtype=np.int64)
 
     root = cluster_tree.parent.min()
-    count = cluster_tree.child.max() - root + 1
+    # At min_cluster_size=1 a weighted point can have a singleton parent
+    # which is filtered out of cluster_tree but still has a condensed row.
+    count = max(cluster_tree.child.max(), condensed_tree.parent.max()) - root + 1
     # Preserve float32 stability accumulation in condensed row order.
     scores = np.zeros(count, dtype=np.float32)
     for i in range(len(condensed_tree.child)):
@@ -675,7 +687,7 @@ def simplify_hierarchy(condensed_tree, persistence_threshold):
         return condensed_tree
 
     n_points = condensed_tree.parent[0]
-    n_nodes = cluster_tree.child[-1] + 1
+    n_nodes = max(condensed_tree.child.max(), condensed_tree.parent.max()) + 1
 
     # track state and changes
     leaf_indicator = np.ones(n_nodes - n_points, dtype=np.bool_)
@@ -835,7 +847,7 @@ def _ordered_clusters(clusters):
             first = clusters.min()
             mask = np.zeros(clusters.max() - first + 1, dtype=np.bool_)
             mask[clusters - first] = True
-            return np.flatnonzero(mask) + first
+            return (np.flatnonzero(mask) + first).astype(clusters.dtype)
     return clusters
 
 
