@@ -18,8 +18,7 @@ import numpy as np
 from pynndescent.distances import fast_distance_alternatives, named_distances
 from pynndescent.utils import check_and_mark_visited
 
-from .boruvka import _join
-from .disjoint_set import ds_find, ds_rank_create
+from .disjoint_set import ds_find, ds_rank_create, ds_union_by_rank
 from .nndescent import build_knn_graph
 from .variables import NUMBA_CACHE
 
@@ -53,22 +52,30 @@ def _local_candidates(ids, distances, core, labels, cursor, n_components):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _contract(forest, labels, best, lower, edges, count):
+def _contract(labels, best, lower, edges, count):
+    # After the first round there are usually many fewer components
+    # than points. Union only the current components, then relabel once.
+    forest = ds_rank_create(len(best))
     for c in range(len(best)):
         if best[c, 2] <= lower[c] and np.isfinite(best[c, 2]):
             u, v = int(best[c, 0]), int(best[c, 1])
-            count = _join(forest, edges, count, u, v, best[c, 2])
+            left = ds_find(forest, labels[u])
+            right = ds_find(forest, labels[v])
+            if left != right:
+                ds_union_by_rank(forest, left, right)
+                edges[count, 0], edges[count, 1], edges[count, 2] = u, v, best[c, 2]
+                count += 1
 
-    # Compact labels keep the per-tree search buffers proportional to
-    # the number of remaining components.
-    component = np.full(len(labels), -1, np.int32)
+    component = np.full(len(best), -1, np.int32)
     size = 0
-    for i in range(len(labels)):
-        root = ds_find(forest, i)
+    for c in range(len(best)):
+        root = ds_find(forest, c)
         if component[root] == -1:
             component[root] = size
             size += 1
-        labels[i] = component[root]
+        component[c] = component[root]
+    for i in range(len(labels)):
+        labels[i] = component[labels[i]]
     return count
 
 
@@ -133,7 +140,7 @@ def _probe(seeds, data, dist, labels, core, i, j):
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
-def _seed_cuts(orders, data, dist, labels, core, best, k):
+def _seed_cuts(orders, data, dist, labels, core, best, k, jumps, first):
     # Keep the best known kNN edge as a separate start for mixed cuts.
     seeds = np.full((len(orders) + 1, len(best), 3), np.inf)
     seeds[-1] = best
@@ -141,15 +148,36 @@ def _seed_cuts(orders, data, dist, labels, core, best, k):
         order = orders[t]
         # Long jumps prevent the same adjacent clusters from monopolizing
         # every tree when the leaf orders contain long homogeneous runs.
-        for p in range(len(order)):
-            i = order[p]
-            for r in range(2 if len(best) > 64 else 1):
-                # Multiplicative hashing scatters probes independently of
-                # the number of rows, including when it is a power of two.
-                h = ((p + r * len(order)) * 2654435761 + 2246822519 * t) & 0xFFFFFFFF
-                j = order[(h * len(order)) >> 32]
-                if labels[i] != labels[j]:
-                    _probe(seeds[t], data, dist, labels, core, i, j)
+        if len(jumps) and not first:
+            # A contraction only unites cuts. Of the fixed long jumps
+            # between any two original components, only their minimum
+            # can win again. Reuse that edge until it becomes internal.
+            for p in range(jumps.shape[1]):
+                w = jumps[t, p, 2]
+                if np.isfinite(w):
+                    i, j = int(jumps[t, p, 0]), int(jumps[t, p, 1])
+                    if labels[i] != labels[j]:
+                        _offer(seeds[t], labels[i], i, j, w)
+                        _offer(seeds[t], labels[j], j, i, w)
+        else:
+            for p in range(len(order)):
+                i = order[p]
+                for r in range(2 if len(best) > 64 else 1):
+                    h = (
+                        (p + r * len(order)) * 2654435761 + 2246822519 * t
+                    ) & 0xFFFFFFFF
+                    j = order[(h * len(order)) >> 32]
+                    a, b = labels[i], labels[j]
+                    if a == b:
+                        continue
+                    d = dist(data[i], data[j])
+                    if np.isfinite(d):
+                        w = max(core[i], core[j], d)
+                        _offer(seeds[t], a, i, j, w)
+                        _offer(seeds[t], b, j, i, w)
+                        if len(jumps):
+                            pair = min(a, b) * len(best) + max(a, b)
+                            _offer(jumps[t], pair, i, j, w)
         # With just one or two neighbors, the graph walk often stops
         # inside a tiny island. Also search a window in each leaf order.
         if k <= 2:
@@ -238,9 +266,22 @@ def _search_pair(data, dist, labels, core, ids, offsets, adjacent, u, v, weight,
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
 def _search_cuts(
-    data, dist, labels, core, ids, offsets, adjacent, orders, best, n_threads
+    data,
+    dist,
+    labels,
+    core,
+    ids,
+    offsets,
+    adjacent,
+    orders,
+    best,
+    n_threads,
+    jumps,
+    first,
 ):
-    seeds = _seed_cuts(orders, data, dist, labels, core, best, ids.shape[1])
+    seeds = _seed_cuts(
+        orders, data, dist, labels, core, best, ids.shape[1], jumps, first
+    )
     for worker in numba.prange(n_threads):
         seen = np.zeros((len(labels) + 7) // 8, np.uint8)
         for task in range(worker, len(seeds) * len(best), n_threads):
@@ -275,11 +316,11 @@ def _search_cuts(
 def _boruvka(index, ids, distances, core, dist):
     n = len(core)
     edges = np.empty((n - 1, 3), np.float64)
-    forest = ds_rank_create(n)
     labels = np.arange(n, dtype=np.int32)
     cursor = np.zeros(n, np.int32)
     count = 0
     orders = None
+    jumps = np.empty((0, 0, 3))
     while count < n - 1:
         best, lower = _local_candidates(ids, distances, core, labels, cursor, n - count)
         # Avoid a long tail of local rounds that absorb only one point.
@@ -289,6 +330,11 @@ def _boruvka(index, ids, distances, core, dist):
                 orders = _leaf_orders(index, n)
                 offsets, adjacent = _reverse_arcs(ids)
             _incoming_candidates(ids, distances, core, labels, cursor, best)
+            # Below 65 components every round uses the same probes.
+            # Bound the cache by 64**2 edges per projection tree.
+            first = not len(jumps) and 3 < len(best) <= 64 and n >= 4096
+            if first:
+                jumps = np.full((len(orders), len(best) ** 2, 3), np.inf)
             _search_cuts(
                 index._raw_data,
                 dist,
@@ -300,11 +346,13 @@ def _boruvka(index, ids, distances, core, dist):
                 orders,
                 best,
                 numba.get_num_threads(),
+                jumps,
+                first,
             )
             if not np.isfinite(best[:, 2]).all():
                 raise ValueError("No finite outgoing edge found for a component.")
             lower.fill(np.inf)
-        count = _contract(forest, labels, best, lower, edges, count)
+        count = _contract(labels, best, lower, edges, count)
     return edges
 
 
@@ -355,13 +403,29 @@ def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
         raise ValueError(
             "algorithm='boruvka_nndescent' requires min_samples < n_samples."
         )
-    if knn_k is None:
-        knn_k = max(3 * min_samples, 15)
-    if not isinstance(knn_k, numbers.Integral) or knn_k < 1:
-        raise ValueError("knn_k must be a positive integer.")
-    k = min(n - 1, max(min_samples, knn_k))
-    index, ids, distances = build_knn_graph(data, k, metric, metric_kwds, random_state)
-    # The public graph has already had distance corrections applied. Use
+    # Keep the general builder for explicit widths, small inputs, large
+    # neighborhoods and metrics with their own PyNNDescent build path.
+    if (
+        knn_k is None
+        and n >= 1024
+        and min_samples <= (20 if metric == "cosine" else 32)
+        and metric in ("euclidean", "cosine")
+        and not metric_kwds
+        and data.shape[1] < 512
+    ):
+        from ._nndescent_index import build_mst_index
+
+        index, ids, distances = build_mst_index(data, min_samples, metric, random_state)
+    else:
+        if knn_k is None:
+            knn_k = max(3 * min_samples, 15)
+        if not isinstance(knn_k, numbers.Integral) or knn_k < 1:
+            raise ValueError("knn_k must be a positive integer.")
+        k = min(n - 1, max(min_samples, knn_k))
+        index, ids, distances = build_knn_graph(
+            data, k, metric, metric_kwds, random_state
+        )
+    # The graph has already had distance corrections applied. Use
     # actual distances for new pairs too (e.g. Euclidean, not squared).
     dist = index._distance_func
     if metric in fast_distance_alternatives:
@@ -370,6 +434,10 @@ def nndescent_mst(data, min_samples, metric, metric_kwds, knn_k, random_state):
     if proxy:
         dist = index._true_distance_func
     _repair_rows(index._raw_data, dist, ids, distances, metric == "cosine", proxy)
-    core = np.zeros(n) if min_samples == 1 else distances[:, min_samples - 1].copy()
+    core = (
+        np.zeros(n)
+        if min_samples == 1
+        else distances[:, min_samples - 1].astype(np.float64)
+    )
     edges = _boruvka(index, ids, distances, core, dist)
     return edges, ids[:, :min_samples].copy(), core

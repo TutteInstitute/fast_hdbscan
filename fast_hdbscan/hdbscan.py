@@ -524,7 +524,9 @@ def compute_minimum_spanning_tree(
         Number of neighbors for KNN graph. Used when algorithm='kruskal' and
         metric='euclidean', or for any pynndescent-backed metric.
         - None : for euclidean/kruskal, exact MST via full pairwise distances;
-          for pynndescent metrics, defaults to max(3 * min_samples, 15).
+          for boruvka_nndescent, tune the degree and candidate pool for
+          supported dense inputs. Other PyNNDescent paths default to
+          max(3 * min_samples, 15).
         - int  : approximate MST via KNN subgraph with this many neighbors.
     cannot_link : scipy sparse matrix or None
         Symmetric sparse matrix of cannot-link constraints.  Entry (i, j) != 0
@@ -838,6 +840,7 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         data and ``knn_k=None``. WSPD requires unweighted input.
     knn_k : int or None
         Number of nearest neighbors for Kruskal or PyNNDescent.
+        Leave unset for automatic tuning with boruvka_nndescent.
     cannot_link : scipy sparse matrix or None
         Pairwise cannot-link constraint matrix.  Mutually exclusive with
         ``cannot_link_groups``.

@@ -39,6 +39,27 @@ def check_tree(edges, n):
     assert connected_components(graph, directed=False)[0] == 1
 
 
+def reweighted_error(x, reference, edges):
+    """Evaluate the ANN topology using exact cores and Euclidean distances."""
+    total = 0.0
+    exact, _, core = reference
+    for start in range(0, len(edges), 65536):
+        u, v = edges[start : start + 65536, :2].astype(np.intp).T
+        raw = np.linalg.norm(x[u].astype(np.float64) - x[v], axis=1)
+        total += np.maximum(raw, np.maximum(core[u], core[v])).sum()
+    return 100 * (total / exact[:, 2].sum() - 1)
+
+
+def neighbor_recall(ids, near):
+    # Bound the temporary comparison array even at millions of points.
+    size = max(1, 8_000_000 // (ids.shape[1] * near.shape[1]))
+    hits = 0
+    for i in range(0, len(ids), size):
+        matched = ids[i : i + size, :, None] == near[i : i + size, None, :]
+        hits += np.count_nonzero(matched.any(axis=2))
+    return 100 * hits / ids.size
+
+
 def quality(reference, candidate):
     e, ids, core = reference
     a, near, approx = candidate
@@ -51,8 +72,7 @@ def quality(reference, candidate):
         weight_error_pct=100 * (a[:, 2].sum() / e[:, 2].sum() - 1),
         largest_edge_error_pct=100 * (a[:, 2].max() / e[:, 2].max() - 1),
         core_match_pct=100 * np.isclose(core, approx, rtol=1e-5).mean(),
-        neighbor_recall_pct=100
-        * (ids[:, :, None] == near[:, None, :]).any(axis=2).mean(),
+        neighbor_recall_pct=neighbor_recall(ids, near),
         ari=adjusted_rand_score(labels, other),
         noise_change_pct=100 * np.mean((labels == -1) != (other == -1)),
         exact_clusters=int(labels.max()) + 1,
@@ -146,7 +166,7 @@ def main():
                             dim=dim,
                             kind=kind,
                             min_samples=args.min_samples,
-                            knn_k=args.knn_k or max(3 * args.min_samples, 15),
+                            knn_k=args.knn_k or "auto",
                             threads=args.threads,
                             seed=seed,
                             repeat=repeat,
@@ -160,6 +180,9 @@ def main():
                         runs.append(row)
                         first, second = second, first
                     metrics = quality(results["kd_ms"], results["ann_ms"])
+                    metrics["reweighted_error_pct"] = reweighted_error(
+                        x, results["kd_ms"], results["ann_ms"][0]
+                    )
                     for row in runs:
                         row.update(metrics)
                         if writer is None:

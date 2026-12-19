@@ -112,14 +112,29 @@ with a finite, symmetric distance and ``1 <= min_samples < n_samples``.
 
     clusterer = fast_hdbscan.HDBSCAN(
         algorithm="boruvka_nndescent", metric="cosine",
-        min_samples=10, knn_k=30, reproducible=True,
+        min_samples=10, reproducible=True,
     )
     labels = clusterer.fit_predict(embeddings)
 
-This option builds one PyNNDescent index, even for low-dimensional
-Euclidean data. The default ``knn_k`` is ``max(3 * min_samples, 15)``,
-clipped to the available neighbors. It controls the size of the index.
-The tree can include edges outside the stored neighbor lists.
+This option builds one PyNNDescent graph, even for low-dimensional
+Euclidean data. Leave ``knn_k=None`` for automatic tuning. For data with
+at least 1,024 rows and fewer than 512 features the tuned path uses
+PyNNDescent's projection forest, leaf initialization and batched distance
+kernels. It supports Euclidean distance up to ``min_samples=32`` and
+cosine distance up to ``min_samples=20``. Each descent round
+samples forward and reverse neighbors separately for new and old edges.
+For Euclidean distance, a wider candidate pool lets the builder store
+shorter rows while still finding close neighbors for core distances.
+For example, at ``min_samples=9`` in 10 dimensions it stores 24 neighbors
+and considers up to 40 candidates per list. Cosine keeps 28 neighbors
+and considers up to 36 candidates per list for the same input size.
+
+Setting ``knn_k`` explicitly selects the general PyNNDescent builder.
+Other metrics, custom metric arguments and inputs outside the tuned
+range also use this builder, with a default of
+``max(3 * min_samples, 15)``. All widths are at least ``min_samples``
+and at most the number of other points. The tree can include edges
+outside the stored neighbor lists.
 
 Each component starts with the lightest outgoing mutual-reachability
 edge it finds in its rows. Take the distance to the kth neighbor for
@@ -133,6 +148,8 @@ of consecutive points on opposite sides, even if the neighbor graph is
 disconnected. Starting from these pairs and additional probes, workers
 alternate between endpoints, searching the neighbor graph in both
 directions while keeping the endpoints on opposite sides of the cut.
+Once few components remain, the search can reuse the best fixed probe
+between each pair across merges. It still checks new run boundaries.
 
 For finite distances, this yields a connected tree with ``n_samples - 1``
 real edges. Both the approximate neighbor lists and the bounded search
@@ -145,7 +162,15 @@ Run ``python -m benchmarking.bench_boruvka_nndescent --connect --exact``
 from the checkout to compare the MST stage with PyNNDescent's
 ``graph_utils.connect_graph`` followed by Kruskal and with dense Prim.
 The benchmark times index construction separately and uses the same
-core distances for every method.
+core distances for every method. To measure the complete tuned path,
+run ``python -m benchmarking.bench_nndescent_scale --n 1000000 --dim 10``.
+It checks connectivity and compares a random sample of neighborhoods
+against a full scan. Add ``--reference leaf`` to compare the full tree
+and reweight the selected edges with exact core distances. Use a fresh
+process per case for peak memory. Timing excludes JIT warmup, data
+generation and verification. For data of high intrinsic dimension, check
+recall before relying on the hierarchy. A connected tree alone gives no
+accuracy guarantee.
 
 Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
 from every MST backend by weight, then by the first and second endpoints

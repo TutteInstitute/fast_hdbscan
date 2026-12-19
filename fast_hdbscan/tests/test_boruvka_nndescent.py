@@ -215,3 +215,103 @@ def test_tiny_islands_in_scrambled_leaf_order():
     core = np.zeros(len(x))
     edges = _boruvka(index, ids, np.zeros(ids.shape), core, euclidean)
     _check_tree(edges, cdist(x, x), core, exact=True)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_construction_only_index(metric):
+    from fast_hdbscan._nndescent_index import build_mst_index
+
+    x, _ = make_blobs(1200, centers=12, n_features=10, cluster_std=0.2, random_state=37)
+    x = x.astype(np.float32)
+    saved = x.copy()
+    index, ids, d = build_mst_index(x, 9, metric, 0)
+    assert ids.shape[1] == (28 if metric == "cosine" else 24)
+    assert np.all(ids != np.arange(len(x))[:, None])
+    assert np.all(np.diff(np.sort(ids, axis=1), axis=1) > 0)
+    assert np.all(np.diff(d, axis=1) >= 0)
+    assert np.all((ids >= 0) & (ids < len(x)))
+    ref = cdist(x, x, metric=metric)
+    ref_rows = np.take_along_axis(ref, ids, axis=1)
+    np.testing.assert_allclose(d, ref_rows, rtol=2e-5, atol=1e-6)
+    exact = np.argsort(ref, axis=1)[:, 1:10]
+    assert (exact[:, :, None] == ids[:, None, :9]).any(axis=2).mean() > 0.995
+    outputs = compute_minimum_spanning_tree(
+        x, algorithm=ALGORITHM, min_samples=9, metric=metric, reproducible=True
+    )
+    edges, near, core = outputs
+    np.testing.assert_array_equal(near, ids[:, :9])
+    np.testing.assert_array_equal(core, d[:, 8])
+    np.testing.assert_array_equal(x, saved)
+    _check_tree(edges, ref, core)
+    for a, b in zip(
+        outputs,
+        compute_minimum_spanning_tree(
+            x, algorithm=ALGORITHM, min_samples=9, metric=metric, reproducible=True
+        ),
+    ):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_candidate_lists_exclude_padding_and_reciprocal_duplicates():
+    from fast_hdbscan._nndescent_index import _sample_candidates
+
+    ids = np.array([[1, 2], [0, -1], [1, 3], [0, -1]], dtype=np.int32)
+    flags = np.array([[1, 0], [1, 0], [1, 1], [0, 0]], dtype=np.uint8)
+    new = np.empty((4, 4), np.int32)
+    old = np.empty_like(new)
+    _sample_candidates((ids, np.zeros_like(ids, dtype=np.float32), flags), new, old, 0)
+    for i, (fresh, previous) in enumerate(
+        [([1], [2, 3]), ([0, 2], []), ([1, 3], [0]), ([2], [0])]
+    ):
+        assert sorted(new[i][new[i] >= 0]) == fresh
+        assert sorted(old[i][old[i] >= 0]) == previous
+    assert not flags.any()
+
+
+def test_jump_minima_survive_contraction():
+    from fast_hdbscan.boruvka_nndescent import _seed_cuts
+
+    rng = np.random.default_rng(822)
+    x = rng.standard_normal((5000, 5)).astype(np.float32)
+    orders = np.asarray([rng.permutation(len(x)) for _ in range(4)], np.int32)
+    core = np.zeros(len(x))
+    labels = np.arange(len(x), dtype=np.int32) % 16
+    jumps = np.full((len(orders), 16**2, 3), np.inf)
+    _seed_cuts(
+        orders, x, euclidean, labels, core, np.full((16, 3), np.inf), 10, jumps, True
+    )
+    for count in (7, 3, 2):
+        labels %= count
+        args = orders, x, euclidean, labels, core, np.full((count, 3), np.inf), 10
+        expected = _seed_cuts(*args, np.empty((0, 0, 3)), False)
+        actual = _seed_cuts(*args, jumps, False)
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_explicit_width_selects_general_index(monkeypatch):
+    from fast_hdbscan import boruvka_nndescent as backend
+
+    original = backend.build_knn_graph
+    widths = []
+
+    def record(x, k, *args):
+        widths.append(k)
+        return original(x, k, *args)
+
+    monkeypatch.setattr(backend, "build_knn_graph", record)
+    x = np.random.default_rng(33).standard_normal((1100, 10))
+    compute_minimum_spanning_tree(
+        x, algorithm=ALGORITHM, min_samples=9, knn_k=27, reproducible=True
+    )
+    assert widths == [27]
+
+
+@pytest.mark.parametrize("dimension", [5, 10, 20, 64])
+def test_candidate_capacity_covers_all_outgoing_neighbors(dimension):
+    from fast_hdbscan._nndescent_index import _widths
+
+    for angular in (False, True):
+        for n in (1024, 1_000_000):
+            for m in range(1, 21 if angular else 33):
+                width, capacity = _widths(m, dimension, n, angular)
+                assert m <= width <= capacity
