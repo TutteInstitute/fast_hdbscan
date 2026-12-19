@@ -1,0 +1,217 @@
+"""Connectivity, MRD weights and cut searches on the experimental ANN path."""
+
+from types import SimpleNamespace
+
+import numba
+import numpy as np
+import pytest
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.distance import cdist
+from sklearn.datasets import make_blobs
+
+pytest.importorskip("pynndescent")
+from pynndescent.distances import euclidean
+
+from fast_hdbscan import HDBSCAN, PLSCAN
+from fast_hdbscan.boruvka_nndescent import _boruvka, _repair_rows
+from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
+
+ALGORITHM = "boruvka_nndescent"
+
+
+def _check_tree(edges, matrix, core, exact=False):
+    n = len(core)
+    assert edges.shape == (n - 1, 3)
+    assert np.isfinite(edges).all()
+    u, v = edges[:, :2].astype(np.intp).T
+    assert np.all((u >= 0) & (v >= 0) & (u < n) & (v < n) & (u != v))
+    # Check connectivity independently of weights, including zero edges.
+    graph = csr_matrix((np.ones(n - 1), (u, v)), shape=(n, n))
+    assert connected_components(graph, directed=False)[0] == 1
+    mrd = np.maximum(matrix, np.maximum.outer(core, core))
+    np.testing.assert_allclose(edges[:, 2], mrd[u, v], rtol=2e-5, atol=1e-6)
+    if exact:
+        # Every edge on the tree path i -> j must be no heavier than
+        # the direct MRD edge. This also checks zero weights and ties.
+        paths = np.full_like(mrd, np.inf)
+        paths[u, v] = paths[v, u] = edges[:, 2]
+        np.fill_diagonal(paths, 0)
+        for i in range(n):
+            np.minimum(paths, np.maximum.outer(paths[:, i], paths[i]), out=paths)
+        assert np.all(paths <= mrd + 1e-5)
+
+
+@pytest.mark.parametrize("min_samples", [1, 4, 12])
+def test_full_rows_preserve_exact_mrd(min_samples):
+    x = np.random.default_rng(42).integers(-2, 3, size=(70, 3)).astype(np.float32)
+    matrix = cdist(x, x)
+    # Supply exact, complete rows independently of PyNNDescent recall.
+    ranked = matrix.copy()
+    np.fill_diagonal(ranked, np.inf)
+    ids = np.argsort(ranked, axis=1)[:, :-1].astype(np.int32)
+    d = np.take_along_axis(matrix, ids, axis=1)
+    core = np.zeros(len(x)) if min_samples == 1 else d[:, min_samples - 1].copy()
+    edges = _boruvka(SimpleNamespace(_raw_data=x), ids, d, core, euclidean)
+    _check_tree(edges, matrix, core, exact=True)
+
+
+def test_search_can_improve_a_connected_graph():
+    # The exact 2NN graph connects two triangles via (2, 3). The
+    # lighter edge (0, 5) is absent from both endpoints' neighbor lists.
+    x = np.array([[13, 21], [20, 29], [3, 29], [2, 13], [0, 4], [6, 10]], np.float32)
+    matrix = cdist(x, x)
+    ids = np.argsort(matrix, axis=1)[:, 1:3].astype(np.int32)
+    d = np.take_along_axis(matrix, ids, axis=1)
+    core = np.zeros(len(x))
+    index = SimpleNamespace(_raw_data=x)
+    edges = _boruvka(index, ids, d, core, euclidean)
+    _check_tree(edges, matrix, core, exact=True)
+    assert edges[:, 2].max() == pytest.approx(matrix[0, 5])
+
+
+def test_two_point_islands_without_rp_forest():
+    # A fixed number of distinct starting points per component would
+    # hang on these islands. A single input permutation suffices.
+    x = np.repeat(np.arange(97, dtype=np.float32), 2).reshape(-1, 1)
+    ids = (np.arange(len(x), dtype=np.int32) ^ 1).reshape(-1, 1)
+    core = np.zeros(len(x))
+    edges = _boruvka(
+        SimpleNamespace(_raw_data=x), ids, np.zeros(ids.shape), core, euclidean
+    )
+    _check_tree(edges, cdist(x, x), core, exact=True)
+
+
+@pytest.mark.parametrize(
+    "metric, scipy_metric, kwds",
+    [
+        ("euclidean", "euclidean", {}),
+        ("cosine", "cosine", {}),
+        ("manhattan", "cityblock", {}),
+        ("minkowski", "minkowski", {"p": 1.5}),
+    ],
+)
+def test_disconnected_index_has_real_cross_edges(metric, scipy_metric, kwds):
+    x, y = make_blobs(252, centers=7, n_features=40, cluster_std=0.25, random_state=9)
+    edges, ids, core = compute_minimum_spanning_tree(
+        x,
+        min_samples=4,
+        metric=metric,
+        metric_kwds=kwds,
+        algorithm=ALGORITHM,
+        knn_k=10,
+        reproducible=True,
+    )
+    assert ids.shape == (len(x), 4)
+    assert np.all(ids != np.arange(len(x))[:, None])
+    assert np.all(y[ids] == y[:, None])
+    matrix = cdist(x, x, metric=scipy_metric, **kwds)
+    np.testing.assert_allclose(
+        core, matrix[np.arange(len(x)), ids[:, -1]], atol=1e-6, rtol=2e-5
+    )
+    _check_tree(edges, matrix, core)
+    u, v = edges[:, :2].astype(np.intp).T
+    assert np.sum(y[u] != y[v]) == 6
+
+
+def test_cosine_crosses_antipodal_groups():
+    x = np.repeat(np.array([[1, 0], [-1, 0]], np.float32), 20, axis=0)
+    edges, _, core = compute_minimum_spanning_tree(
+        x,
+        algorithm=ALGORITHM,
+        metric="cosine",
+        min_samples=1,
+        knn_k=5,
+        reproducible=True,
+    )
+    _check_tree(edges, cdist(x, x, "cosine"), core, exact=True)
+    assert edges[:, 2].max() == pytest.approx(2.0)
+
+
+def test_repair_incomplete_rows():
+    x = np.array([[0], [1], [3]], np.float32)
+    ids = np.array([[1], [1], [-1]], np.int32)
+    distances = np.array([[1.0], [0.0], [np.inf]])
+    _repair_rows(x, euclidean, ids, distances)
+    np.testing.assert_array_equal(ids[:, 0], [1, 0, 1])
+    np.testing.assert_array_equal(distances[:, 0], [1, 1, 2])
+
+
+def test_parallel_search_is_repeatable_on_fixed_index():
+    x, _ = make_blobs(400, centers=40, n_features=10, cluster_std=0.05, random_state=9)
+    x = x.astype(np.float32)
+    d = cdist(x, x)
+    ids = np.argsort(d, axis=1)[:, 1:5].astype(np.int32)
+    distances = np.take_along_axis(d, ids, axis=1)
+    rng = np.random.default_rng(5)
+    leaves = np.array([rng.permutation(len(x)) for _ in range(5)], np.int32)
+    index = SimpleNamespace(_raw_data=x, _rp_forest=leaves)
+    args = index, ids, distances, distances[:, -1].copy(), euclidean
+    previous = numba.get_num_threads()
+    try:
+        numba.set_num_threads(1)
+        expected = _boruvka(*args)
+        numba.set_num_threads(min(4, numba.config.NUMBA_NUM_THREADS))
+        np.testing.assert_array_equal(_boruvka(*args), expected)
+    finally:
+        numba.set_num_threads(previous)
+
+
+def test_estimators_and_reproducibility():
+    x, _ = make_blobs(240, centers=4, n_features=3, random_state=4, cluster_std=0.2)
+    kwargs = dict(algorithm=ALGORITHM, min_samples=5, reproducible=True)
+    a = HDBSCAN(**kwargs).fit(x)
+    b = HDBSCAN(**kwargs).fit(x)
+    np.testing.assert_array_equal(a._min_spanning_tree, b._min_spanning_tree)
+    assert np.isfinite(a._min_spanning_tree).all()
+    assert PLSCAN(**kwargs).fit(x).labels_.shape == (len(x),)
+
+
+def test_input_contract():
+    x = np.eye(12)
+    mst, ids, core = compute_minimum_spanning_tree(x[:1], algorithm=ALGORITHM)
+    assert mst.shape == (0, 3) and ids.shape == (1, 0) and np.isinf(core[0])
+    for kwargs in [
+        dict(min_samples=0),
+        dict(min_samples=len(x)),
+        dict(knn_k=-1),
+        dict(metric="precomputed"),
+        dict(cannot_link=csr_matrix(x)),
+    ]:
+        with pytest.raises(ValueError):
+            compute_minimum_spanning_tree(x, algorithm=ALGORITHM, **kwargs)
+    with pytest.raises(ValueError, match="dense"):
+        compute_minimum_spanning_tree(csr_matrix(x), algorithm=ALGORITHM)
+    with pytest.raises(NotImplementedError, match="sample_weights"):
+        compute_minimum_spanning_tree(
+            x, algorithm=ALGORITHM, sample_weights=np.ones(len(x))
+        )
+
+
+def test_alternating_search_uses_reachability_and_reverse_arcs():
+    from fast_hdbscan.boruvka_nndescent import _reverse_arcs, _search_pair
+
+    # Vertex 1 is closest to the opposite side but has a large core.
+    # The only route to vertex 2 is against a directed neighbor arc.
+    x = np.array([[0], [4], [3], [10], [8]], np.float32)
+    core = np.array([0.0, 15.0, 0.0, 0.0, 0.0])
+    ids = np.array([[1], [0], [0], [4], [3]], np.int32)
+    labels = np.array([0, 0, 0, 1, 1], np.int32)
+    seen = np.zeros(1, np.uint8)
+    w, i, j = _search_pair(
+        x, euclidean, labels, core, ids, *_reverse_arcs(ids), 0, 3, 10.0, seen
+    )
+    assert w == 5.0 and {i, j} == {2, 4}
+    assert not seen.any()
+
+
+def test_tiny_islands_in_scrambled_leaf_order():
+    # With a 1NN index every walk is confined to one pair on each
+    # side. The closest two pairs may be far apart in the leaf order.
+    x = np.repeat(np.arange(16, dtype=np.float32), 2).reshape(-1, 1)
+    ids = (np.arange(len(x), dtype=np.int32) ^ 1).reshape(-1, 1)
+    order = np.random.default_rng(721).permutation(len(x)).reshape(1, -1)
+    index = SimpleNamespace(_raw_data=x, _rp_forest=order)
+    core = np.zeros(len(x))
+    edges = _boruvka(index, ids, np.zeros(ids.shape), core, euclidean)
+    _check_tree(edges, cdist(x, x), core, exact=True)

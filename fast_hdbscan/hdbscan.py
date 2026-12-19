@@ -44,11 +44,16 @@ _REPRODUCIBLE_KNN_SEED = 0
 
 
 def _validate_mst_algorithm(algorithm, metric, knn_k):
-    if algorithm not in ("boruvka", "boruvka_sesqui", "wspd", "kruskal"):
+    if algorithm not in (
+        "boruvka", "boruvka_sesqui", "boruvka_nndescent", "wspd", "kruskal"
+    ):
         raise ValueError(
-            "algorithm must be 'boruvka', 'boruvka_sesqui', 'wspd' or 'kruskal'. "
+            "algorithm must be 'boruvka', 'boruvka_sesqui', 'boruvka_nndescent', "
+            "'wspd' or 'kruskal'. "
             f"Got {algorithm!r}."
         )
+    if algorithm == "boruvka_nndescent" and metric == "precomputed":
+        raise ValueError("algorithm='boruvka_nndescent' requires a feature matrix.")
     if algorithm in ("boruvka_sesqui", "wspd"):
         if metric != "euclidean":
             raise ValueError(f"algorithm={algorithm!r} requires metric='euclidean'.")
@@ -503,8 +508,12 @@ def compute_minimum_spanning_tree(
         pynndescent (e.g. 'cosine', 'manhattan', 'minkowski', etc.).
     algorithm : str
         MST algorithm to use.
-        - 'boruvka' (default) : point queries for Euclidean KD-trees and
-          Borůvka on CoreGraph (float32) for precomputed / pynndescent.
+        - 'boruvka' (default) : point queries for Euclidean KD-trees,
+          Borůvka on CoreGraph for precomputed graphs, and Kruskal for
+          PyNNDescent-backed metrics.
+        - 'boruvka_nndescent' : experimental approximate Borůvka on a
+          PyNNDescent index. Requires dense, unweighted feature data and
+          min_samples < n_samples. Searches beyond the stored neighbors.
         - 'boruvka_sesqui' : experimental exact leaf-query Borůvka for dense
           Euclidean data. Uses the KD-tree even above 30 dimensions.
         - 'wspd' : experimental exact MemoGFK on well-separated pairs for
@@ -581,6 +590,27 @@ def compute_minimum_spanning_tree(
             from .precomputed import compute_mst_from_precomputed_sparse
 
             return compute_mst_from_precomputed_sparse(data, min_samples)
+
+    if algorithm == "boruvka_nndescent":
+        if sample_weights is not None:
+            raise NotImplementedError(
+                "algorithm='boruvka_nndescent' does not support sample_weights."
+            )
+        if issparse(data):
+            raise ValueError("algorithm='boruvka_nndescent' requires dense feature data.")
+        from .nndescent import _check_pynndescent_available
+
+        _check_pynndescent_available()
+        from .boruvka_nndescent import nndescent_mst
+
+        return nndescent_mst(
+            check_array(data),
+            min_samples,
+            metric,
+            metric_kwds,
+            knn_k,
+            _REPRODUCIBLE_KNN_SEED if reproducible else None,
+        )
 
     if algorithm in ("boruvka_sesqui", "wspd"):
         # Explicit exact searches must never fall through to PyNNDescent.
@@ -801,11 +831,13 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
     metric : str
         ``'euclidean'``, ``'precomputed'``, or any pynndescent metric.
     algorithm : str
-        ``'boruvka'`` (default), ``'kruskal'``, ``'boruvka_sesqui'`` or ``'wspd'``.
+        ``'boruvka'`` (default), ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
+        or ``'boruvka_nndescent'``. The last option uses approximate
+        PyNNDescent graph search on dense, unweighted features.
         The experimental leaf-query and WSPD backends require dense Euclidean
         data and ``knn_k=None``. WSPD requires unweighted input.
     knn_k : int or None
-        Number of nearest neighbors for KNN graph (Kruskal only).
+        Number of nearest neighbors for Kruskal or PyNNDescent.
     cannot_link : scipy sparse matrix or None
         Pairwise cannot-link constraint matrix.  Mutually exclusive with
         ``cannot_link_groups``.
@@ -894,6 +926,8 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
 
     def fit(self, X, y=None, sample_weight=None, **fit_params):
         _validate_mst_algorithm(self.algorithm, self.metric, self.knn_k)
+        if self.algorithm == "boruvka_nndescent" and issparse(X):
+            raise ValueError("algorithm='boruvka_nndescent' requires dense feature data.")
         if self.algorithm in ("boruvka_sesqui", "wspd") and issparse(X):
             raise ValueError(
                 f"algorithm={self.algorithm!r} requires dense Euclidean data."
@@ -1289,7 +1323,9 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         used, but requires ``pynndescent`` to be installed.
 
     algorithm : str, default='boruvka'
-        ``'boruvka'``, ``'kruskal'``, ``'boruvka_sesqui'`` or ``'wspd'``.
+        ``'boruvka'``, ``'kruskal'``, ``'boruvka_sesqui'``, ``'wspd'``
+        or ``'boruvka_nndescent'``. The last option uses approximate
+        PyNNDescent graph search on dense, unweighted features.
         The experimental leaf-query and WSPD backends require dense Euclidean
         data and ``knn_k=None``. WSPD requires unweighted input.
         ``'kruskal'`` is required when using ``cannot_link`` constraints.

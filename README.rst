@@ -103,6 +103,50 @@ Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
 ``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
 Euclidean distances directly.
 
+For high-dimensional vectors and other distance metrics, try the
+experimental ``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN.
+Install ``fast_hdbscan[nndescent]`` and supply dense, unweighted features
+with a finite, symmetric distance and ``1 <= min_samples < n_samples``.
+
+.. code:: python
+
+    clusterer = fast_hdbscan.HDBSCAN(
+        algorithm="boruvka_nndescent", metric="cosine",
+        min_samples=10, knn_k=30, reproducible=True,
+    )
+    labels = clusterer.fit_predict(embeddings)
+
+This option builds one PyNNDescent index, even for low-dimensional
+Euclidean data. The default ``knn_k`` is ``max(3 * min_samples, 15)``,
+clipped to the available neighbors. It controls the size of the index.
+The tree can include edges outside the stored neighbor lists.
+
+Each component starts with the lightest outgoing mutual-reachability
+edge it finds in its rows. Take the distance to the kth neighbor for
+each point in a component. With exact neighbors, the minimum of those
+distances is a lower bound on the weight of any unseen outgoing edge.
+A component can merge immediately if its best edge is at or below
+that bound.
+When too few components can merge, the search uses the order of points
+in PyNNDescent's random projection trees. Every nontrivial cut has a pair
+of consecutive points on opposite sides, even if the neighbor graph is
+disconnected. Starting from these pairs and additional probes, workers
+alternate between endpoints, searching the neighbor graph in both
+directions while keeping the endpoints on opposite sides of the cut.
+
+For finite distances, this yields a connected tree with ``n_samples - 1``
+real edges. Both the approximate neighbor lists and the bounded search
+can miss the lightest edge. This can change the hierarchy even when the
+initial graph is connected. The search uses extra memory for reverse
+neighbor lists and projection tree orders. It supports neither sample
+weights nor cannot-link constraints.
+
+Run ``python -m benchmarking.bench_boruvka_nndescent --connect --exact``
+from the checkout to compare the MST stage with PyNNDescent's
+``graph_utils.connect_graph`` followed by Kruskal and with dense Prim.
+The benchmark times index construction separately and uses the same
+core distances for every method.
+
 Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
 from every MST backend by weight, then by the first and second endpoints
 as stored. This preserves HDBSCAN's existing tie order. Earlier versions
