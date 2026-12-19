@@ -63,6 +63,9 @@ with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesq
 In up to five dimensions the initial neighbor search usually starts in
 each point's own KD-tree leaf. Points in that leaf share pairwise distances.
 When ties could change the neighbor order, the search starts at the root.
+In 2D and 3D, each worker uses SIMD to update short sorted neighbor lists
+in a private buffer of 16 entries, including the query point. Equal
+distances retain their visit order.
 For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
 the same variable-depth tree serves both the neighbor search and the MST.
 It splits wide boxes at their midpoint and uses the local mean near the

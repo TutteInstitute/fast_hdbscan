@@ -15,7 +15,12 @@ from fast_hdbscan.boruvka_sesqui import (
     _search_leaves,
 )
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
-from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
+from fast_hdbscan.numba_kdtree import (
+    _SHORT_LIST_SIZE,
+    _packed_self_query,
+    build_kdtree,
+    parallel_tree_query,
+)
 
 
 ALGORITHM = "boruvka_sesqui"
@@ -47,9 +52,35 @@ def test_home_distances_match_packed_scan(dim):
     assert (tile[23:] == -1).all() and (tile[:, 23:] == -1).all()
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+def test_short_lists_match_packed_scan_at_every_width(dim):
+    # Ties can straddle the cutoff and SIMD lane boundaries. Small leaves
+    # also force the initial list to fill across multiple leaf visits.
+    rng = np.random.default_rng(197)
+    for x in (rng.integers(-2, 3, (257, dim)), rng.normal(size=(257, dim))):
+        tree = build_kdtree(x.astype(np.float32), leaf_size=5)
+        for width in range(1, _SHORT_LIST_SIZE + 2):
+            expected = _packed_self_query(tree, width)
+            actual = _query_neighbors(tree, width, True)
+            for result, reference in zip(actual, expected):
+                np.testing.assert_array_equal(result, reference)
+
+
 @pytest.mark.parametrize("scale", [1e-21, 1.0, 1e14])
 @pytest.mark.parametrize(
-    "dim,width", [(4, 8), (4, 10), (4, 11), (5, 6), (5, 16), (5, 17)]
+    "dim,width",
+    [
+        (2, 10),
+        (2, 16),
+        (3, 8),
+        (3, 16),
+        (4, 8),
+        (4, 10),
+        (4, 11),
+        (5, 6),
+        (5, 16),
+        (5, 17),
+    ],
 )
 def test_leaf_screen_preserves_near_ties(scale, dim, width):
     # Almost equidistant candidates spread across many leaves. The screen

@@ -744,6 +744,60 @@ def _insert_neighbor(distances, indices, d, j):
     indices[pos] = j
 
 
+_SHORT_LIST_SIZE = 16
+
+
+@intrinsic
+def _insert_short(typingctx, distances, indices, d, j):
+    """Stable insertion into a full, private 16-slot distance/ID buffer."""
+    if (
+        distances.dtype != numba.float32
+        or indices.dtype != numba.int32
+        or distances.layout != "C"
+        or indices.layout != "C"
+        or d != numba.float32
+    ):
+        return None
+
+    def codegen(context, builder, sig, args):
+        n = _SHORT_LIST_SIZE
+        i32 = ir.IntType(32)
+        lanes = ir.VectorType(i32, n)
+
+        def pointer(k, dtype):
+            array = context.make_array(sig.args[k])(context, builder, args[k])
+            return builder.bitcast(array.data, ir.VectorType(dtype, n).as_pointer())
+
+        def broadcast(value):
+            undef = ir.Constant(ir.VectorType(value.type, n), ir.Undefined)
+            first = builder.insert_element(undef, value, i32(0))
+            return builder.shuffle_vector(first, undef, ir.Constant(lanes, [0] * n))
+
+        dp = pointer(0, ir.FloatType())
+        ip = pointer(1, i32)
+        old_d = builder.load(dp, align=4)
+        old_i = builder.load(ip, align=4)
+        new_d = broadcast(args[2])
+        new_i = broadcast(context.cast(builder, args[3], sig.args[3], numba.int32))
+
+        # Each slot keeps its value, takes the new pair, or shifts its
+        # predecessor right. Strict comparisons leave equal keys in order.
+        order = ir.Constant(lanes, [n] + list(range(n - 1)))
+        prev_d = builder.shuffle_vector(old_d, new_d, order)
+        prev_i = builder.shuffle_vector(old_i, new_i, order)
+        change = builder.fcmp_ordered("<", new_d, old_d)
+        shift = builder.fcmp_ordered("<", new_d, prev_d)
+        for ptr, old, prev, new in (
+            (dp, old_d, prev_d, new_d),
+            (ip, old_i, prev_i, new_i),
+        ):
+            value = builder.select(shift, prev, new)
+            builder.store(builder.select(change, value, old), ptr, align=4)
+        return context.get_dummy_value()
+
+    return numba.types.void(distances, indices, d, j), codegen
+
+
 @numba.njit(inline="always", fastmath=True)
 def _leaf_distances(data, point, start, end, scratch, dim):
     # Keep this loop independent of the branchy sorted-list updates. Constant
@@ -889,10 +943,42 @@ def _query_point(
     home=None,
     columns=None,
 ):
+    return _query_point_impl(
+        tree,
+        point,
+        distances,
+        indices,
+        stack,
+        bounds,
+        packed,
+        scratch,
+        home,
+        columns,
+        None,
+    )
+
+
+@numba.njit(inline="always")
+def _query_point_impl(
+    tree,
+    point,
+    distances,
+    indices,
+    stack,
+    bounds,
+    packed,
+    scratch,
+    home,
+    columns,
+    width,
+):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
     small = packed is not None or len(distances) <= 32
     worst = len(distances) - 1 if small else 0
+    if width is not None:
+        # The SIMD list is padded. Only its requested prefix sets the radius.
+        worst = width - 1
     limit = distances[worst]
     visited = 0
     size = 0
@@ -909,11 +995,15 @@ def _query_point(
                     # The caller has already filled this row of the symmetric
                     # tile. Consume it in the same order as a regular scan.
                     pass
-                elif home is not None and (
-                    # Adaptive trees serve only the short 4D and 5D scans.
-                    hasattr(tree, "leaves")
-                    or (dim == 4 and len(distances) <= 10)
-                    or (dim == 5 and len(distances) <= 16)
+                elif (
+                    width is None
+                    and home is not None
+                    and (
+                        # Adaptive trees serve only the short 4D and 5D scans.
+                        hasattr(tree, "leaves")
+                        or (dim == 4 and len(distances) <= 10)
+                        or (dim == 5 and len(distances) <= 16)
+                    )
                 ):
                     if dim == 4:
                         limit = _screen_leaf(
@@ -945,8 +1035,11 @@ def _query_point(
                 for pos in range(start, end):
                     d = scratch[pos - start]
                     if d < limit:
-                        _insert_neighbor(distances, indices, d, pos)
-                        limit = distances[-1]
+                        if width is not None:
+                            _insert_short(distances, indices, d, pos)
+                        else:
+                            _insert_neighbor(distances, indices, d, pos)
+                        limit = distances[worst]
             else:
                 for pos in range(start, end):
                     j = tree.idx_array[pos]

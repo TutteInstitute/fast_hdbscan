@@ -6,6 +6,7 @@ from llvmlite import ir
 from numba.extending import intrinsic
 
 from .numba_kdtree import (
+    _SHORT_LIST_SIZE,
     _STACK_SIZE,
     _leaf_at,
     _leaf_distances,
@@ -13,6 +14,7 @@ from .numba_kdtree import (
     _packed_row,
     _packed_self_query,
     _parent,
+    _query_point_impl,
     point_to_node_lower_bound_rdist,
     rdist,
 )
@@ -138,7 +140,8 @@ def _home_distances(packed, start, end, tile):
             tile[i, j] = tile[j, i]
 
 
-@numba.njit(parallel=True, cache=NUMBA_CACHE)
+# Match _query_point's arithmetic when inlining the short-list traversal.
+@numba.njit(parallel=True, fastmath=True, cache=NUMBA_CACHE)
 def _leaf_self_query(tree, k):
     """Share the initial descent and distances within each query leaf."""
     n_leaves = (len(tree.is_leaf) + 1) // 2
@@ -156,6 +159,12 @@ def _leaf_self_query(tree, k):
     if packed.shape[1] == 5 and (hasattr(tree, "leaves") or k <= 16):
         columns = np.ascontiguousarray(packed.T)
     n = len(packed)
+    short = (
+        not numba.config.DISABLE_JIT
+        and not hasattr(tree, "leaves")
+        and 2 <= packed.shape[1] <= 3
+        and k <= _SHORT_LIST_SIZE
+    )
     distances = np.empty((n, k), np.float32)
     indices = np.empty((n, k), np.int32)
     block = 8
@@ -164,6 +173,8 @@ def _leaf_self_query(tree, k):
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
         tile = np.empty((max_size, max_size), np.float32)
+        local_d = np.empty(_SHORT_LIST_SIZE, np.float32)
+        local_i = np.empty(_SHORT_LIST_SIZE, np.int32)
         for rank in range(first, min(first + block, n_leaves)):
             leaf = _leaf_at(tree, rank)
             home = _query_start(tree, leaf)
@@ -177,6 +188,30 @@ def _leaf_self_query(tree, k):
                     _prefetch_write(distances, offset)
                     _prefetch_write(indices, offset)
                 # Each row is private and becomes scratch after the first scan.
+                if short:
+                    # Keep the padded list local throughout the traversal.
+                    # Only scatter the requested prefix after the last update.
+                    local_d[:] = np.inf
+                    local_i[:] = -1
+                    _query_point_impl(
+                        tree,
+                        packed[pos],
+                        local_d,
+                        local_i,
+                        stack,
+                        bounds,
+                        packed,
+                        tile[pos - start],
+                        home,
+                        None,
+                        k,
+                    )
+                    row = tree.idx_array[pos]
+                    for col in range(k):
+                        idx = local_i[col]
+                        distances[row, col] = local_d[col]
+                        indices[row, col] = tree.idx_array[idx] if idx >= 0 else -1
+                    continue
                 _packed_row(
                     tree,
                     packed,
