@@ -7,7 +7,12 @@ from sklearn.datasets import make_blobs
 
 from fast_hdbscan import HDBSCAN, PLSCAN, approximate_predict, fast_hdbscan
 from fast_hdbscan.boruvka import _query_neighbors, _search_batches
-from fast_hdbscan.boruvka_sesqui import _node_min_cores, _query_start, _search_leaves
+from fast_hdbscan.boruvka_sesqui import (
+    _home_distances,
+    _node_min_cores,
+    _query_start,
+    _search_leaves,
+)
 from fast_hdbscan.hdbscan import compute_minimum_spanning_tree
 from fast_hdbscan.numba_kdtree import build_kdtree, parallel_tree_query
 
@@ -25,6 +30,45 @@ def test_leaf_self_query_matches_root_order(dim, leaf_size, width):
         actual = _query_neighbors(tree, width, True)
         for result, reference in zip(actual, expected):
             np.testing.assert_array_equal(result, reference)
+
+
+@pytest.mark.parametrize("dim", [2, 3, 4, 5])
+def test_home_distances_match_packed_scan(dim):
+    x = np.random.default_rng(13).normal(size=(29, dim)).astype(np.float32)
+    x[8] = x[3]
+    tile = np.full((32, 32), -1, np.float32)
+    _home_distances(x, 3, 26, tile)
+    tree = build_kdtree(x[3:26], leaf_size=32)
+    distances, ids = _query_neighbors(tree, 23)
+    expected = np.empty_like(distances)
+    np.put_along_axis(expected, ids, distances, axis=1)
+    np.testing.assert_array_equal(tile[:23, :23], expected)
+    assert (tile[23:] == -1).all() and (tile[:, 23:] == -1).all()
+
+
+@pytest.mark.parametrize("scale", [1e-21, 1.0, 1e14])
+@pytest.mark.parametrize("width", [6, 16, 17])
+def test_five_dimensional_screen_preserves_near_ties(scale, width):
+    # Almost equidistant candidates spread across many leaves. The screen
+    # and the exact reduction can round to opposite sides of the radius.
+    x = np.random.default_rng(15).normal(size=(537, 5))
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    x[0] = 0
+    x[1::5] *= 1 + np.finfo(np.float32).eps
+    tree = build_kdtree((scale * x).astype(np.float32), leaf_size=20)
+    expected = _query_neighbors(tree, width)
+    actual = _query_neighbors(tree, width, True)
+    for result, reference in zip(actual, expected):
+        np.testing.assert_array_equal(result, reference)
+
+
+def test_oversized_leaf_uses_packed_query():
+    x = np.random.default_rng(11).normal(size=(521, 5)).astype(np.float32)
+    tree = build_kdtree(x, leaf_size=80)
+    expected = _query_neighbors(tree, 6)
+    actual = _query_neighbors(tree, 6, True)
+    for result, reference in zip(actual, expected):
+        np.testing.assert_array_equal(result, reference)
 
 
 def test_leaf_start_preserves_ties_across_ancestors():

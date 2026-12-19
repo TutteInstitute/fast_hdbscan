@@ -7,7 +7,9 @@ from numba.extending import intrinsic
 
 from .numba_kdtree import (
     _STACK_SIZE,
+    _leaf_distances,
     _packed_row,
+    _packed_self_query,
     point_to_node_lower_bound_rdist,
     rdist,
 )
@@ -54,6 +56,8 @@ def _prefetch_write(typingctx, array, offset):
         i32 = ir.IntType(32)
         ptr = ir.IntType(8).as_pointer()
         typ = ir.FunctionType(ir.VoidType(), [ptr, i32, i32, i32])
+        # LLVM selects the target instruction or drops the hint on CPUs
+        # without a suitable prefetch instruction.
         fn = builder.module.declare_intrinsic("llvm.prefetch", [ptr], fnty=typ)
         # Write, high temporal locality, data cache.
         builder.call(fn, [builder.bitcast(address, ptr), i32(1), i32(3), i32(1)])
@@ -75,33 +79,68 @@ def _query_start(tree, leaf):
     return leaf
 
 
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _home_distances(packed, start, end, tile):
+    """Compute each unordered pair in the query leaf once, in packed order."""
+    dim = packed.shape[1]
+    for i in range(end - start):
+        p = start + i
+        tile[i, i] = np.float32(0)
+        # Use the same distance kernels as an ordinary packed leaf scan.
+        if dim == 2:
+            _leaf_distances(packed, packed[p], p + 1, end, tile[i, i + 1 :], 2)
+        elif dim == 3:
+            _leaf_distances(packed, packed[p], p + 1, end, tile[i, i + 1 :], 3)
+        else:
+            for j in range(i + 1, end - start):
+                tile[i, j] = rdist(packed[p], packed[start + j])
+        for j in range(i):
+            tile[i, j] = tile[j, i]
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
 def _leaf_self_query(tree, k):
-    """Share the initial descent across a leaf of low-dimensional queries."""
-    packed = tree.data[tree.idx_array]
-    n = len(packed)
-    distances = np.empty((n, k), np.float32)
-    indices = np.empty((n, k), np.int32)
+    """Share the initial descent and distances within each query leaf."""
     first_leaf = len(tree.is_leaf) // 2
     max_size = 0
     for leaf in range(first_leaf, len(tree.is_leaf)):
         max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
+    # The standard trees have at most 40 points per leaf. Bound per-worker
+    # storage to 16 KiB even when given a tree with unusually large leaves.
+    if max_size > 64:
+        return _packed_self_query(tree, k)
+    packed = tree.data[tree.idx_array]
+    n = len(packed)
+    distances = np.empty((n, k), np.float32)
+    indices = np.empty((n, k), np.int32)
     block = 8
     for chunk in numba.prange((len(tree.is_leaf) - first_leaf + block - 1) // block):
         first = first_leaf + chunk * block
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
-        scratch = np.empty(max_size, np.float32)
+        tile = np.empty((max_size, max_size), np.float32)
         for leaf in range(first, min(first + block, len(tree.is_leaf))):
             home = _query_start(tree, leaf)
-            for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
+            start, end = tree.idx_start[leaf], tree.idx_end[leaf]
+            if home:
+                _home_distances(packed, start, end, tile)
+            for pos in range(start, end):
                 # Coordinates are sequential, but result rows are scattered.
-                if pos + 4 < n:
+                if not numba.config.DISABLE_JIT and pos + 4 < n:
                     offset = tree.idx_array[pos + 4] * k
                     _prefetch_write(distances, offset)
                     _prefetch_write(indices, offset)
+                # Each row is private and becomes scratch after the first scan.
                 _packed_row(
-                    tree, packed, pos, distances, indices, stack, bounds, scratch, home
+                    tree,
+                    packed,
+                    pos,
+                    distances,
+                    indices,
+                    stack,
+                    bounds,
+                    tile[pos - start],
+                    home,
                 )
     return distances, indices
 

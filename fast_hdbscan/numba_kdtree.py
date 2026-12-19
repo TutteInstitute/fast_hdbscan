@@ -631,12 +631,35 @@ def _insert_neighbor(distances, indices, d, j):
 def _leaf_distances(data, point, start, end, scratch, dim):
     # Keep this loop independent of the branchy sorted-list updates. Constant
     # widths let LLVM unroll the inner loop and vectorize across points.
+    closest = np.float32(np.inf)
     for pos in range(start, end):
         d = np.float32(0)
         for axis in range(dim):
             delta = point[axis] - data[pos, axis]
             d += delta * delta
         scratch[pos - start] = d
+        closest = min(closest, d)
+    return closest
+
+
+@numba.njit(inline="always")
+def _screen_leaf_5d(packed, point, start, end, scratch, distances, indices, limit):
+    # A constant-width pass can reject a whole leaf. Unlike rdist, its
+    # reduction may be reassociated, so only rdist may accept a neighbor.
+    # Both sums have five nonnegative squared terms. Allow 32 float32 eps
+    # for the two reductions and absolute slack for underflow.
+    slack = np.float32(32 * np.finfo(np.float32).eps)
+    floor = np.float32(32 * np.finfo(np.float32).tiny)
+    bound = limit * (np.float32(1) + slack) + floor
+    closest = _leaf_distances(packed, point, start, end, scratch, 5)
+    if closest <= bound:
+        for pos in range(start, end):
+            if scratch[pos - start] <= bound:
+                d = rdist(point, packed[pos])
+                if d < limit:
+                    _insert_neighbor(distances, indices, d, pos)
+                    limit = distances[-1]
+    return limit
 
 
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
@@ -659,10 +682,20 @@ def _query_point(
             visited += end - start
             if packed is not None:
                 dim = packed.shape[1]
-                if dim == 2:
+                if home is not None and home and node == home:
+                    # The caller has already filled this row of the symmetric
+                    # tile. Consume it in the same order as a regular scan.
+                    pass
+                elif dim == 2:
                     _leaf_distances(packed, point, start, end, scratch, 2)
                 elif dim == 3:
                     _leaf_distances(packed, point, start, end, scratch, 3)
+                elif home is not None and dim == 5 and len(distances) <= 16:
+                    limit = _screen_leaf_5d(
+                        packed, point, start, end, scratch, distances, indices, limit
+                    )
+                    # The screen has already inserted all qualifying points.
+                    end = start
                 else:
                     # Keep the same reduction order as the outgoing-edge
                     # search for wider vectors, including near-ties in 5D.
