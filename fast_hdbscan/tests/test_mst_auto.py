@@ -151,3 +151,110 @@ def test_auto_precomputed_and_constraints(estimator, exact_calls):
     assert not exact_calls
     with pytest.raises(ValueError, match="kruskal"):
         estimator(algorithm="auto", cannot_link=graph).fit(x)
+
+
+@pytest.mark.parametrize(
+    "n,d,k,width,weighted,kwds,expected",
+    [
+        (99_999, 10, 9, None, False, None, "boruvka_sesqui"),
+        (100_000, 5, 9, None, False, None, "boruvka_sesqui"),
+        (100_000, 10, 4, None, False, None, "boruvka_sesqui"),
+        (100_000, 10, 17, None, False, None, "boruvka_sesqui"),
+        (100_000, 10, 9, None, True, None, "boruvka_sesqui"),
+        (100_000, 10, 9, 27, False, None, "boruvka"),
+        (100_000, 10, 9, None, False, {"p": 2}, "boruvka_sesqui"),
+        (100_000, 31, 9, None, False, None, "boruvka"),
+    ],
+)
+def test_auto_skips_probe(monkeypatch, n, d, k, width, weighted, kwds, expected):
+    from fast_hdbscan import _mst_selection
+
+    def unexpected(data):
+        pytest.fail("Probed outside the calibrated range")
+
+    monkeypatch.setattr(_mst_selection, "recommend_mst", unexpected)
+    x = np.broadcast_to(np.float32(0), (n, d))
+    weights = np.broadcast_to(np.float32(1), (n,)) if weighted else None
+    assert mst._auto_euclidean_algorithm(x, k, width, weights, kwds) == expected
+
+
+@pytest.mark.parametrize("d,k", [(6, 5), (30, 16)])
+@pytest.mark.parametrize("answer", [None, "boruvka_sesqui", "boruvka_nndescent"])
+def test_auto_probe_and_missing_dependency(monkeypatch, d, k, answer):
+    from fast_hdbscan import _mst_selection, nndescent
+
+    x = np.broadcast_to(np.float32(0), (100_000, d))
+    monkeypatch.setattr(_mst_selection, "recommend_mst", lambda data: answer)
+    monkeypatch.setattr(nndescent, "_supports_ann_boruvka", lambda: True)
+    assert mst._auto_euclidean_algorithm(x, k, None, None, {}) == (
+        answer or "boruvka_sesqui"
+    )
+    monkeypatch.setattr(nndescent, "_supports_ann_boruvka", lambda: False)
+    assert mst._auto_euclidean_algorithm(x, k, None, None, {}) == "boruvka_sesqui"
+
+
+def test_auto_old_or_missing_pynndescent(monkeypatch):
+    from fast_hdbscan import nndescent
+
+    monkeypatch.setattr(nndescent, "HAVE_PYNNDESCENT", False)
+    assert not nndescent._supports_ann_boruvka()
+    pynndescent = pytest.importorskip("pynndescent")
+    monkeypatch.setattr(nndescent, "HAVE_PYNNDESCENT", True)
+    monkeypatch.setattr(pynndescent, "__version__", "0.7.0")
+    assert not nndescent._supports_ann_boruvka()
+    monkeypatch.setattr(pynndescent, "__version__", "0.8.0")
+    assert nndescent._supports_ann_boruvka()
+
+
+@pytest.mark.parametrize("reproducible,seed", [(False, None), (True, 0)])
+def test_auto_selects_ann_from_data(monkeypatch, reproducible, seed):
+    pytest.importorskip("pynndescent", minversion="0.8")
+    from fast_hdbscan import boruvka_nndescent as ann
+
+    x = np.random.default_rng(14).normal(size=(100_000, 10)).astype(np.float32)
+    marker = object()
+
+    def capture(data, m, metric, kwds, width, random_state):
+        assert data is x
+        assert (m, metric, kwds, width, random_state) == (
+            9,
+            "euclidean",
+            None,
+            None,
+            seed,
+        )
+        return marker
+
+    monkeypatch.setattr(ann, "nndescent_mst", capture)
+    result = mst.compute_minimum_spanning_tree(
+        x, algorithm="auto", min_samples=9, reproducible=reproducible
+    )
+    assert result is marker
+
+
+@pytest.mark.parametrize("estimator", [HDBSCAN, PLSCAN])
+def test_auto_ann_fit_and_refit(estimator, monkeypatch):
+    pytest.importorskip("pynndescent", minversion="0.8")
+    from fast_hdbscan import boruvka_nndescent as ann
+
+    # Keep the real probe and production dispatch on a fixed dataset.
+    rng = np.random.default_rng(13)
+    x = rng.normal(size=(100_000, 10)).astype(np.float32)
+    called = []
+    real_mst = ann.nndescent_mst
+
+    def record(*args, **kwargs):
+        called.append(args[0].shape)
+        return real_mst(*args, **kwargs)
+
+    monkeypatch.setattr(ann, "nndescent_mst", record)
+    kwargs = dict(min_samples=9, reproducible=True)
+    auto = estimator(algorithm="auto", **kwargs).fit(x)
+    assert called == [x.shape]
+    explicit = estimator(algorithm="boruvka_nndescent", **kwargs).fit(x)
+    np.testing.assert_array_equal(auto.labels_, explicit.labels_)
+    # Same shape, but all coordinates lie on a line.
+    line = np.repeat(x[:, :1], 10, axis=1)
+    auto.fit(line)
+    assert called == [x.shape, x.shape]
+    assert auto.algorithm == "auto"

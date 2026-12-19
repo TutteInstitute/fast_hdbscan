@@ -18,6 +18,18 @@ except ImportError:
     HAVE_PYNNDESCENT = False
 
 
+def _supports_ann_boruvka():
+    """Older optional installs can still serve the original graph path."""
+    if not HAVE_PYNNDESCENT:
+        return False
+    import pynndescent
+
+    try:
+        return np.lib.NumpyVersion(pynndescent.__version__) >= "0.8.0"
+    except (AttributeError, ValueError):
+        return False
+
+
 def _check_pynndescent_available():
     """Check that pynndescent is installed, raise informative error if not."""
     try:

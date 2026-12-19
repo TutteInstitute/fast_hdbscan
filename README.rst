@@ -58,24 +58,53 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
+Automatic MST selection
+~~~~~~~~~~~~~~~~~~~~~~~
+
 Use ``HDBSCAN(algorithm="auto")`` or ``PLSCAN(algorithm="auto")`` to choose
-between the two exact Borůvka searches for dense Euclidean data through
-30 dimensions. The default remains ``algorithm="boruvka"``, which uses a
-balanced KD-tree and searches for outgoing edges one point at a time.
-Automatic selection switches to the experimental leaf-query backend
-(``"boruvka_sesqui"``) at the following sample counts.
+an MST builder on each fit. The default remains ``algorithm="boruvka"``.
+**Automatic selection can use approximate neighbors.** To require an
+exact KD-tree search for dense Euclidean data, choose
+``algorithm="boruvka_sesqui"`` and leave ``knn_k=None``.
 
-* In 1D–4D, use leaf queries from 1,000 samples.
-* In 5D, use leaf queries from 2,000 samples, or 1,000 if ``min_samples=1``.
-* In 6D–30D, use leaf queries from 192 samples.
+.. code:: python
 
-These cutoffs are the same for weighted and unweighted data and do not
-depend on the worker count. Above 30 dimensions, ``"auto"`` and ``"boruvka"``
-use PyNNDescent for unweighted data and exact point queries for weighted
-data. Precomputed distances, other metrics and explicit ``knn_k`` values
-retain the default dispatch. Cannot-link constraints require ``"kruskal"``.
+    clusterer = fast_hdbscan.HDBSCAN(
+        algorithm="auto", min_samples=9, reproducible=True
+    )
+    labels = clusterer.fit_predict(data)
 
-Both Borůvka backends share the initial neighbor search. In up to five
+Through 30 dimensions, automatic selection first chooses the exact
+point or leaf traversal. It switches from point to leaf queries at
+1,000 rows in 1D–4D, at 2,000 rows in 5D (1,000 for ``min_samples=1``),
+and at 192 rows in 6D–30D.
+
+With ``fast_hdbscan[nndescent]`` installed, ``"auto"`` can select
+``"boruvka_nndescent"`` in place of the leaf traversal on large inputs.
+This applies to dense, unweighted Euclidean data with at least 100,000
+rows, 6–30 columns, ``5 <= min_samples <= 16``, no custom metric
+arguments and ``knn_k=None``.
+
+The selector builds a small KD-tree on 8,192 sampled rows and counts
+distance evaluations for up to 1,024 separate nearest-neighbor queries.
+It chooses approximate Borůvka only when both calibrated cutoffs favor
+it and PyNNDescent 0.8 or newer is available. Otherwise it keeps the
+exact leaf traversal. The probe uses a fixed seed. Set
+``reproducible=True`` to fix the seed of the approximate index as well.
+The cutoffs estimate runtime and cannot guarantee a speedup or exact
+clustering. To inspect the probe alone from a checkout, run
+``python -m benchmarking.mst_probe features.npy``.
+
+Above 30 dimensions, ``"auto"`` and ``"boruvka"`` keep the existing
+PyNNDescent graph path for unweighted data and exact point queries
+for weighted data. Precomputed distances, other metrics and explicit
+``knn_k`` values retain the default dispatch. Cannot-link constraints
+require ``"kruskal"``.
+
+MST backends
+~~~~~~~~~~~~
+
+Both KD-tree Borůvka backends share the initial neighbor search. In up to five
 dimensions, queries for up to 65 neighbors including self usually start in
 each point's own KD-tree leaf. Points in that leaf share pairwise distances.
 When ties could change the neighbor order, the search starts at the root.
