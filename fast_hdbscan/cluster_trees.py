@@ -899,9 +899,11 @@ def get_cluster_label_vector(tree, clusters, cluster_selection_epsilon, n_sample
 def max_lambdas(tree, clusters):
     result = {c: 0.0 for c in clusters}
 
+    # As in hdbscan, a cluster lasts until its last point falls out or it
+    # splits, so child clusters count as well as points
     for n in range(tree.parent.shape[0]):
         cluster = tree.parent[n]
-        if cluster in clusters and tree.child_size[n] == 1:
+        if cluster in clusters:
             result[cluster] = max(result[cluster], tree.lambda_val[n])
 
     return result
@@ -909,14 +911,14 @@ def max_lambdas(tree, clusters):
 
 @numba.njit(cache=NUMBA_CACHE)
 def cluster_deaths(tree):
-    """Largest direct unit-weight fall-out lambda for each cluster."""
+    """Largest lambda among the direct children, points and clusters, of each
+    cluster: the lambda at which its last point falls out or it splits."""
     root = tree.parent.min()
     count = max(tree.parent.max(), tree.child.max()) - root + 1
     deaths = np.zeros(count, dtype=np.float64)
     for i in range(len(tree.parent)):
-        if tree.child_size[i] == 1:
-            parent = tree.parent[i] - root
-            deaths[parent] = max(deaths[parent], tree.lambda_val[i])
+        parent = tree.parent[i] - root
+        deaths[parent] = max(deaths[parent], tree.lambda_val[i])
     return deaths
 
 

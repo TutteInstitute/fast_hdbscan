@@ -202,10 +202,11 @@ def test_placement_walks_up_the_hand_built_tree(hand_built):
     # lambda 4 >= point 0's own lambda: stays in leaf 10, labelled by its selected parent 8
     labels, probabilities, _ = place(hand_built, 0, 0.25)
     assert (labels[0], probabilities[0]) == (0, 1.0)
-    # lambda 1.2: walks up past leaf 10 (born at 2.0) into 8 (born at 1.0)
+    # lambda 1.2: walks up past leaf 10 (born at 2.0) into 8 (born at 1.0),
+    # which lasts until it splits at 2.0
     labels, probabilities, _ = place(hand_built, 0, 1 / 1.2)
     assert labels[0] == 0
-    assert probabilities[0] == pytest.approx(1.2 / 1.5)
+    assert probabilities[0] == pytest.approx(1.2 / 2.0)
     # lambda 1.0 equals the birth of 9, so the point leaves 9 for the root: noise
     labels, _, _ = place(hand_built, 4, 1.0)
     assert labels[0] == -1

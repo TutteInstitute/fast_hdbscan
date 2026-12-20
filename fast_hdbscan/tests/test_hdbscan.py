@@ -828,3 +828,37 @@ def test_epsilon_search_keeps_unrelated_subtree():
     labels = HDBSCAN(min_cluster_size=20, cluster_selection_epsilon=2.0).fit_predict(X)
     assert np.sum(labels == -1) == 0
     assert len(np.unique(labels)) == 4
+
+
+@pytest.mark.parametrize("min_cluster_size", [5, 15, 40])
+@pytest.mark.parametrize("cluster_selection_method", ["eom", "leaf"])
+def test_probabilities_match_hdbscan_on_same_tree(
+    min_cluster_size, cluster_selection_method
+):
+    pytest.importorskip("hdbscan")
+    from hdbscan._hdbscan_tree import compute_stability, get_clusters
+
+    data, _ = make_blobs(n_samples=300, centers=4, cluster_std=1.2, random_state=3)
+    model = HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        cluster_selection_method=cluster_selection_method,
+    ).fit(data)
+    # hdbscan's cluster selection and probabilities on our tree, in its dtypes,
+    # so tree differences don't mix in
+    tree = np.empty(
+        len(model._condensed_tree),
+        dtype=[
+            ("parent", np.intp),
+            ("child", np.intp),
+            ("lambda_val", np.float64),
+            ("child_size", np.intp),
+        ],
+    )
+    for name in tree.dtype.names:
+        tree[name] = model._condensed_tree[name]
+    labels, probabilities, _ = get_clusters(
+        tree, compute_stability(tree), cluster_selection_method=cluster_selection_method
+    )
+
+    np.testing.assert_array_equal(model.labels_, labels)
+    np.testing.assert_allclose(model.probabilities_, probabilities, atol=1e-6)
