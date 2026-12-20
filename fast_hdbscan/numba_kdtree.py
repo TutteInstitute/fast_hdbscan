@@ -467,12 +467,22 @@ def _introselect(data, idx_array, axis, left, right, nth):
 
 
 def build_kdtree(data, leaf_size=40):
-    n_samples = data.shape[0]
-    n_features = data.shape[1]
     data = data.astype(np.float32, order="C")
 
     if leaf_size < 1:
         raise ValueError("leaf_size must be greater than or equal to 1")
+    tree, n_levels = _allocate_kdtree(data, leaf_size)
+    if len(data) >= 16384 and numba.get_num_threads() > 1:
+        _build_parallel(tree, n_levels)
+    else:
+        _build_serial(tree)
+    return tree
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _allocate_kdtree(data, leaf_size):
+    n_samples = data.shape[0]
+    n_features = data.shape[1]
 
     # determine number of levels in the tree, and from this
     # the number of nodes in the tree.  This results in leaf nodes
@@ -498,10 +508,13 @@ def build_kdtree(data, leaf_size=40):
         is_leaf_array,
         node_bounds,
     )
-    if n_samples >= 16384 and numba.get_num_threads() > 1:
-        _build_parallel(tree, n_levels)
-    else:
-        _build_serial(tree)
+    return tree, n_levels
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _build_kdtree(data, leaf_size):
+    tree, _ = _allocate_kdtree(data, leaf_size)
+    _build_serial(tree)
     return tree
 
 
@@ -942,6 +955,7 @@ def _query_point(
     scratch=None,
     home=None,
     columns=None,
+    sample_weights=None,
 ):
     return _query_point_impl(
         tree,
@@ -955,6 +969,7 @@ def _query_point(
         home,
         columns,
         None,
+        sample_weights,
     )
 
 
@@ -971,6 +986,7 @@ def _query_point_impl(
     home,
     columns,
     width,
+    sample_weights=None,
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
@@ -1043,6 +1059,8 @@ def _query_point_impl(
             else:
                 for pos in range(start, end):
                     j = tree.idx_array[pos]
+                    if sample_weights is not None and sample_weights[j] == 0:
+                        continue
                     d = rdist(point, tree.data[j])
                     if d < limit:
                         if small:

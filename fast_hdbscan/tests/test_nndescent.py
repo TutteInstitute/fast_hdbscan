@@ -17,7 +17,7 @@ from sklearn.metrics import adjusted_rand_score
 # Skip entire module if pynndescent is not installed
 pynndescent = pytest.importorskip("pynndescent")
 
-from fast_hdbscan import HDBSCAN, fast_hdbscan
+from fast_hdbscan import HDBSCAN, PLSCAN, fast_hdbscan
 from fast_hdbscan.nndescent import (
     _check_pynndescent_available,
     build_knn_graph,
@@ -380,6 +380,32 @@ class TestErrorHandling:
         params = model.get_params()
         assert "metric_kwds" in params
         assert params["metric_kwds"] == {"some_key": 42}
+
+
+@pytest.mark.parametrize("estimator", [HDBSCAN, PLSCAN])
+@pytest.mark.parametrize(
+    "metric, dim, knn_k", [("euclidean", 31, None), ("cosine", 6, 20)]
+)
+def test_auto_pynndescent_dispatch(monkeypatch, estimator, metric, dim, knn_k):
+    from fast_hdbscan import nndescent
+
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return compute_mst_from_knn_graph(*args, **kwargs)
+
+    monkeypatch.setattr(nndescent, "compute_mst_from_knn_graph", spy)
+    x, _ = make_blobs(n_samples=250, n_features=dim, random_state=5)
+    options = dict(metric=metric, min_samples=5, knn_k=knn_k, reproducible=True)
+    auto = estimator(algorithm="auto", **options).fit(x)
+    default = estimator(**options).fit(x)
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert calls[0]["metric"] == metric
+    assert calls[0]["knn_k"] == knn_k
+    assert calls[0]["random_state"] == 0
+    np.testing.assert_array_equal(auto.labels_, default.labels_)
 
 
 @pytest.mark.parametrize("metric, n_features", [("cosine", 10), ("euclidean", 40)])
