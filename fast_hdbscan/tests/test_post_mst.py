@@ -80,7 +80,10 @@ def test_labels_follow_selected_ancestors_and_skip_zero_lambda_points():
     labels = get_cluster_label_vector(tree, selected, 0.0, 8)
     np.testing.assert_array_equal(labels, [-1, 0, 1, 1, 0, 0, 0, 0])
     strengths = get_point_membership_strength_vector(tree, selected, labels)
-    np.testing.assert_array_equal(strengths, [0, 1, 0.25, 1, 1, 1, 1, 1])
+    # 9 lasts until it splits at 3, so point 1, out at 2, has strength 2 / 3
+    np.testing.assert_array_equal(
+        strengths, np.float32([0, 2 / 3, 0.25, 1, 1, 1, 1, 1])
+    )
 
 
 @pytest.mark.parametrize("n", [4, 11, 32, 73])
