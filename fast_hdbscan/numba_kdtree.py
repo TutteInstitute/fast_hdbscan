@@ -1,7 +1,11 @@
+import sys
+from collections import namedtuple
+
 import numba
 import numpy as np
+from llvmlite import ir
+from numba.extending import intrinsic
 
-from collections import namedtuple
 from .variables import NUMBA_CACHE
 
 NumbaKDTree = namedtuple(
@@ -64,12 +68,34 @@ def kdtree_to_numba(sklearn_kdtree):
     )
 
 
+@numba.njit(inline="always")
+def _small_bounds(tree, start, end, lo, hi, dim):
+    # Keep both extrema in registers across the indirect row loads. Literal
+    # widths let LLVM remove the dimension checks from the scan.
+    l0 = l1 = l2 = l3 = l4 = np.float32(np.inf)
+    h0 = h1 = h2 = h3 = h4 = np.float32(-np.inf)
+    for pos in range(start, end):
+        row = tree.data[tree.idx_array[pos]]
+        l0, h0 = min(l0, row[0]), max(h0, row[0])
+        l1, h1 = min(l1, row[1]), max(h1, row[1])
+        if dim >= 3:
+            l2, h2 = min(l2, row[2]), max(h2, row[2])
+        if dim >= 4:
+            l3, h3 = min(l3, row[3]), max(h3, row[3])
+        if dim >= 5:
+            l4, h4 = min(l4, row[4]), max(h4, row[4])
+    lo[0], hi[0] = l0, h0
+    lo[1], hi[1] = l1, h1
+    if dim >= 3:
+        lo[2], hi[2] = l2, h2
+    if dim >= 4:
+        lo[3], hi[3] = l3, h3
+    if dim >= 5:
+        lo[4], hi[4] = l4, h4
+
+
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
-def _build_node(tree, node):
-    start = tree.idx_start[node]
-    end = tree.idx_end[node]
-    lo = tree.node_bounds[0, node]
-    hi = tree.node_bounds[1, node]
+def _scan_bounds(tree, start, end, lo, hi):
     for j in range(tree.data.shape[1]):
         lo[j] = np.inf
         hi[j] = -np.inf
@@ -78,6 +104,25 @@ def _build_node(tree, node):
         for j in range(tree.data.shape[1]):
             lo[j] = min(lo[j], row[j])
             hi[j] = max(hi[j], row[j])
+
+
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _build_node(tree, node):
+    start = tree.idx_start[node]
+    end = tree.idx_end[node]
+    lo = tree.node_bounds[0, node]
+    hi = tree.node_bounds[1, node]
+    dim = tree.data.shape[1]
+    if dim == 2:
+        _small_bounds(tree, start, end, lo, hi, 2)
+    elif dim == 3:
+        _small_bounds(tree, start, end, lo, hi, 3)
+    elif dim == 4:
+        _small_bounds(tree, start, end, lo, hi, 4)
+    elif dim == 5:
+        _small_bounds(tree, start, end, lo, hi, 5)
+    else:
+        _scan_bounds(tree, start, end, lo, hi)
 
     # The widest axis is available from the bounds. Avoid a second scan
     # of the points in every internal node.
@@ -265,6 +310,50 @@ def _median_of_three_pivot(data, idx_array, axis, left, right):
     return mid
 
 
+_PARTITION_BLOCK = 32
+
+
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _partition_blocks(data, order, axis, i, j, pivot, pivot_idx):
+    # Collect misplaced positions in scan order. Incrementing a count by
+    # the comparison result avoids an unpredictable branch on each point.
+    left = np.empty(_PARTITION_BLOCK, np.intp)
+    right = np.empty(_PARTITION_BLOCK, np.intp)
+    n_left = n_right = used_left = used_right = 0
+    while j - i >= 2 * _PARTITION_BLOCK:
+        if used_left == n_left:
+            used_left = n_left = 0
+            for pos in range(i, i + _PARTITION_BLOCK):
+                idx = order[pos]
+                x = data[idx, axis]
+                left[n_left] = pos
+                n_left += (x > pivot) | ((x == pivot) & (idx >= pivot_idx))
+            i += _PARTITION_BLOCK
+        if used_right == n_right:
+            used_right = n_right = 0
+            for pos in range(j, j - _PARTITION_BLOCK, -1):
+                idx = order[pos]
+                x = data[idx, axis]
+                right[n_right] = pos
+                n_right += (x < pivot) | ((x == pivot) & (idx < pivot_idx))
+            j -= _PARTITION_BLOCK
+
+        count = min(n_left - used_left, n_right - used_right)
+        for k in range(count):
+            a, b = left[used_left + k], right[used_right + k]
+            order[a], order[b] = order[b], order[a]
+        used_left += count
+        used_right += count
+
+    # Resume at the first unmatched position, if any. This reproduces
+    # the scalar partition's swaps, including the order within each leaf.
+    if used_left < n_left:
+        i = left[used_left]
+    if used_right < n_right:
+        j = right[used_right]
+    return i, j
+
+
 @numba.njit(
     "intp(float32[:,::1], intp[::1], intp, intp, intp, intp)",
     fastmath=True,
@@ -287,6 +376,10 @@ def _partition_indices(data, idx_array, axis, left, right, pivot_idx):
 
     i = left
     j = right - 2
+    if j - i >= 4 * _PARTITION_BLOCK:
+        i, j = _partition_blocks(
+            data, idx_array, axis, i, j, pivot_value, pivot_original_idx
+        )
 
     while True:
         # Find element from left that should be on right
@@ -569,7 +662,7 @@ def deheap_sort(distances, indices):
 
 
 # Depth-first search needs at most one pending sibling per level. The
-# balanced, heap-indexed tree is limited to int32 node counts.
+# adaptive builder also enforces this limit on unbalanced paths.
 _STACK_SIZE = 32
 
 # Self queries use sorted insertion through 64 neighbors plus the point
@@ -577,16 +670,58 @@ _STACK_SIZE = 32
 _SELF_QUERY_WIDTH = 65
 
 
+@numba.njit(inline="always")
+def _left_child(tree, node):
+    # Both layouts allocate siblings together, left first. Numba resolves
+    # the layout at compile time from the tree's named tuple type.
+    if hasattr(tree, "children"):
+        return tree.children[node]
+    return 2 * node + 1
+
+
+@numba.njit(inline="always")
+def _parent(tree, node):
+    if hasattr(tree, "parents"):
+        return tree.parents[node]
+    return (node - 1) // 2
+
+
+@numba.njit(inline="always")
+def _leaf_at(tree, rank):
+    """Translate a position in spatial order to its node index."""
+    if hasattr(tree, "leaves"):
+        return tree.leaves[rank]
+    return len(tree.is_leaf) // 2 + np.intp(rank)
+
+
+@numba.njit(inline="always")
+def _short_box_distance(lo, hi, point, dim):
+    distance = np.float32(0)
+    for axis in range(dim):
+        gap = max(np.float32(0), lo[axis] - point[axis], point[axis] - hi[axis])
+        distance += gap * gap
+    return distance
+
+
+@numba.njit(inline="always")
+def _node_distance(tree, node, point, leaf_query):
+    lo = tree.node_bounds[0, node]
+    hi = tree.node_bounds[1, node]
+    # Match the constant-width distance loops in the packed leaf scan.
+    if leaf_query:
+        if point.size == 2:
+            return _short_box_distance(lo, hi, point, 2)
+        if point.size == 3:
+            return _short_box_distance(lo, hi, point, 3)
+    return point_to_node_lower_bound_rdist(lo, hi, point)
+
+
 @numba.njit(inline="always", cache=NUMBA_CACHE)
-def _descend(tree, node, point, limit, stack, bounds, size):
-    left = 2 * node + 1
+def _descend(tree, node, point, limit, stack, bounds, size, leaf_query=False):
+    left = _left_child(tree, node)
     right = left + 1
-    dl = point_to_node_lower_bound_rdist(
-        tree.node_bounds[0, left], tree.node_bounds[1, left], point
-    )
-    dr = point_to_node_lower_bound_rdist(
-        tree.node_bounds[0, right], tree.node_bounds[1, right], point
-    )
+    dl = _node_distance(tree, left, point, leaf_query)
+    dr = _node_distance(tree, right, point, leaf_query)
     if dl > dr:
         left, right = right, left
         dl, dr = dr, dl
@@ -609,6 +744,60 @@ def _insert_neighbor(distances, indices, d, j):
     indices[pos] = j
 
 
+_SHORT_LIST_SIZE = 16
+
+
+@intrinsic
+def _insert_short(typingctx, distances, indices, d, j):
+    """Stable insertion into a full, private 16-slot distance/ID buffer."""
+    if (
+        distances.dtype != numba.float32
+        or indices.dtype != numba.int32
+        or distances.layout != "C"
+        or indices.layout != "C"
+        or d != numba.float32
+    ):
+        return None
+
+    def codegen(context, builder, sig, args):
+        n = _SHORT_LIST_SIZE
+        i32 = ir.IntType(32)
+        lanes = ir.VectorType(i32, n)
+
+        def pointer(k, dtype):
+            array = context.make_array(sig.args[k])(context, builder, args[k])
+            return builder.bitcast(array.data, ir.VectorType(dtype, n).as_pointer())
+
+        def broadcast(value):
+            undef = ir.Constant(ir.VectorType(value.type, n), ir.Undefined)
+            first = builder.insert_element(undef, value, i32(0))
+            return builder.shuffle_vector(first, undef, ir.Constant(lanes, [0] * n))
+
+        dp = pointer(0, ir.FloatType())
+        ip = pointer(1, i32)
+        old_d = builder.load(dp, align=4)
+        old_i = builder.load(ip, align=4)
+        new_d = broadcast(args[2])
+        new_i = broadcast(context.cast(builder, args[3], sig.args[3], numba.int32))
+
+        # Each slot keeps its value, takes the new pair, or shifts its
+        # predecessor right. Strict comparisons leave equal keys in order.
+        order = ir.Constant(lanes, [n] + list(range(n - 1)))
+        prev_d = builder.shuffle_vector(old_d, new_d, order)
+        prev_i = builder.shuffle_vector(old_i, new_i, order)
+        change = builder.fcmp_ordered("<", new_d, old_d)
+        shift = builder.fcmp_ordered("<", new_d, prev_d)
+        for ptr, old, prev, new in (
+            (dp, old_d, prev_d, new_d),
+            (ip, old_i, prev_i, new_i),
+        ):
+            value = builder.select(shift, prev, new)
+            builder.store(builder.select(change, value, old), ptr, align=4)
+        return context.get_dummy_value()
+
+    return numba.types.void(distances, indices, d, j), codegen
+
+
 @numba.njit(inline="always", fastmath=True)
 def _leaf_distances(data, point, start, end, scratch, dim):
     # Keep this loop independent of the branchy sorted-list updates. Constant
@@ -621,18 +810,180 @@ def _leaf_distances(data, point, start, end, scratch, dim):
         scratch[pos - start] = d
 
 
+@intrinsic
+def _mask_eight(typingctx, packed, point, start, bound, columns):
+    """Screen eight 4D rows or eight positions in each of five columns."""
+    by_axis = isinstance(columns, numba.types.Array)
+    source = columns if by_axis else packed
+    if (
+        source.dtype != numba.float32
+        or point.dtype != numba.float32
+        or source.layout != "C"
+        or point.layout != "C"
+        or bound != numba.float32
+    ):
+        return None
+
+    def codegen(context, builder, sig, args):
+        src = 4 if by_axis else 0
+        values = context.make_array(sig.args[src])(context, builder, args[src])
+        query = context.make_array(sig.args[1])(context, builder, args[1])
+        f32, i32 = ir.FloatType(), ir.IntType(32)
+        vector = ir.VectorType(f32, 8)
+        lanes = ir.VectorType(i32, 8)
+
+        def broadcast(value):
+            undef = ir.Constant(vector, ir.Undefined)
+            first = builder.insert_element(undef, value, i32(0))
+            return builder.shuffle_vector(first, undef, ir.Constant(lanes, [0] * 8))
+
+        # LLVM chooses the native vector width. Four interleaved coordinates
+        # shuffle cheaply. For five, load a contiguous vector per coordinate.
+        if by_axis:
+            length = builder.extract_value(values.shape, 1)
+        else:
+            offset = builder.mul(args[2], args[2].type(4))
+            ptr = builder.gep(values.data, [offset])
+            block = ir.VectorType(f32, 32)
+            data = builder.load(builder.bitcast(ptr, block.as_pointer()), align=4)
+        total = ir.Constant(vector, None)
+        for axis in range(5 if by_axis else 4):
+            if by_axis:
+                offset = builder.add(args[2], builder.mul(length, length.type(axis)))
+                ptr = builder.gep(values.data, [offset])
+                coords = builder.load(
+                    builder.bitcast(ptr, vector.as_pointer()), align=4
+                )
+            else:
+                order = ir.Constant(lanes, list(range(axis, 32, 4)))
+                coords = builder.shuffle_vector(data, data, order)
+            x = builder.load(builder.gep(query.data, [i32(axis)]))
+            diff = builder.fsub(broadcast(x), coords)
+            term = builder.fmul(diff, diff, flags=("contract",))
+            total = builder.fadd(total, term, flags=("contract",))
+        hits = builder.fcmp_ordered("<=", total, broadcast(args[3]))
+        if sys.byteorder == "big":
+            reverse = ir.Constant(lanes, list(range(7, -1, -1)))
+            hits = builder.shuffle_vector(hits, hits, reverse)
+        return builder.zext(builder.bitcast(hits, ir.IntType(8)), ir.IntType(64))
+
+    return numba.types.uint64(packed, point, start, bound, columns), codegen
+
+
+@intrinsic
+def _first_set_bit(typingctx, bits):
+    """Index of the lowest set bit in a nonzero uint64."""
+
+    def codegen(context, builder, sig, args):
+        return builder.cttz(args[0], ir.IntType(1)(1))
+
+    return numba.types.int64(bits), codegen
+
+
+@numba.njit(inline="always")
+def _screen_leaf(
+    packed, point, start, end, distances, indices, limit, dim, columns=None
+):
+    # Constant-width arithmetic can be reassociated. Use it only to reject
+    # candidates, with slack for both reductions of at most five squared
+    # terms and a floor for underflow. Only rdist may accept a neighbor.
+    scale = np.float32(1 + 32 * np.finfo(np.float32).eps)
+    floor = np.float32(32 * np.finfo(np.float32).tiny)
+    bound = limit * scale + floor
+    if (
+        not numba.config.DISABLE_JIT
+        and (dim == 4 or columns is not None)
+        and 8 <= end - start <= 64
+    ):
+        # A single mask covers this leaf. Overlap the last group with the
+        # previous one to stay inside the leaf, combining duplicate bits.
+        bits = np.uint64(0)
+        pos = start
+        while pos < end - 8:
+            group = _mask_eight(packed, point, pos, bound, columns)
+            bits |= group << np.uint64(pos - start)
+            pos += 8
+        tail = _mask_eight(packed, point, end - 8, bound, columns)
+        bits |= tail << np.uint64(end - 8 - start)
+        # The radius can only shrink. Recheck survivors in packed order so
+        # equal distances have the same priority as in the scalar search.
+        while bits:
+            pos = start + _first_set_bit(bits)
+            bits &= bits - np.uint64(1)
+            d = rdist(point, packed[pos])
+            if d < limit:
+                _insert_neighbor(distances, indices, d, pos)
+                limit = distances[-1]
+        return limit
+    for pos in range(start, end):
+        estimate = np.float32(0)
+        for axis in range(dim):
+            delta = point[axis] - packed[pos, axis]
+            estimate += delta * delta
+        if estimate <= bound:
+            d = rdist(point, packed[pos])
+            if d < limit:
+                _insert_neighbor(distances, indices, d, pos)
+                limit = distances[-1]
+                # Tighten the screen immediately, without a second leaf scan.
+                bound = limit * scale + floor
+    return limit
+
+
 @numba.njit(cache=NUMBA_CACHE, fastmath=True)
 def _query_point(
-    tree, point, distances, indices, stack, bounds, packed=None, scratch=None
+    tree,
+    point,
+    distances,
+    indices,
+    stack,
+    bounds,
+    packed=None,
+    scratch=None,
+    home=None,
+    columns=None,
+):
+    return _query_point_impl(
+        tree,
+        point,
+        distances,
+        indices,
+        stack,
+        bounds,
+        packed,
+        scratch,
+        home,
+        columns,
+        None,
+    )
+
+
+@numba.njit(inline="always")
+def _query_point_impl(
+    tree,
+    point,
+    distances,
+    indices,
+    stack,
+    bounds,
+    packed,
+    scratch,
+    home,
+    columns,
+    width,
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
     small = packed is not None or len(distances) <= 32
     worst = len(distances) - 1 if small else 0
+    if width is not None:
+        # The SIMD list is padded. Only its requested prefix sets the radius.
+        worst = width - 1
     limit = distances[worst]
     visited = 0
     size = 0
-    node = 0
+    ancestor = 0 if home is None else home
+    node = ancestor
     while True:
         if tree.is_leaf[node]:
             start = tree.idx_start[node]
@@ -640,7 +991,39 @@ def _query_point(
             visited += end - start
             if packed is not None:
                 dim = packed.shape[1]
-                if dim == 2:
+                if home is not None and home and node == home:
+                    # The caller has already filled this row of the symmetric
+                    # tile. Consume it in the same order as a regular scan.
+                    pass
+                elif (
+                    width is None
+                    and home is not None
+                    and (
+                        # Adaptive trees serve only the short 4D and 5D scans.
+                        hasattr(tree, "leaves")
+                        or (dim == 4 and len(distances) <= 10)
+                        or (dim == 5 and len(distances) <= 16)
+                    )
+                ):
+                    if dim == 4:
+                        limit = _screen_leaf(
+                            packed, point, start, end, distances, indices, limit, 4
+                        )
+                    else:
+                        limit = _screen_leaf(
+                            packed,
+                            point,
+                            start,
+                            end,
+                            distances,
+                            indices,
+                            limit,
+                            5,
+                            columns,
+                        )
+                    # The screen has already inserted all qualifying points.
+                    end = start
+                elif dim == 2:
                     _leaf_distances(packed, point, start, end, scratch, 2)
                 elif dim == 3:
                     _leaf_distances(packed, point, start, end, scratch, 3)
@@ -652,8 +1035,11 @@ def _query_point(
                 for pos in range(start, end):
                     d = scratch[pos - start]
                     if d < limit:
-                        _insert_neighbor(distances, indices, d, pos)
-                        limit = distances[-1]
+                        if width is not None:
+                            _insert_short(distances, indices, d, pos)
+                        else:
+                            _insert_neighbor(distances, indices, d, pos)
+                        limit = distances[worst]
             else:
                 for pos in range(start, end):
                     j = tree.idx_array[pos]
@@ -665,7 +1051,9 @@ def _query_point(
                             simple_heap_push(distances, indices, d, j)
                         limit = distances[worst]
         else:
-            node, size = _descend(tree, node, point, limit, stack, bounds, size)
+            node, size = _descend(
+                tree, node, point, limit, stack, bounds, size, home is not None
+            )
             if node >= 0:
                 continue
         while size:
@@ -674,7 +1062,41 @@ def _query_point(
                 node = stack[size]
                 break
         else:
-            return visited
+            # The containing branch is already exhausted. Climb until a
+            # sibling can improve the current radius, then descend normally.
+            while ancestor:
+                sibling = ancestor - 1 if ancestor % 2 == 0 else ancestor + 1
+                ancestor = _parent(tree, ancestor)
+                if _node_distance(tree, sibling, point, True) < limit:
+                    node = sibling
+                    break
+            else:
+                return visited
+
+
+@numba.njit(inline="always")
+def _packed_row(
+    tree, packed, pos, distances, indices, stack, bounds, scratch, home, columns=None
+):
+    row = tree.idx_array[pos]
+    distances[row, :] = np.inf
+    indices[row, :] = -1
+    _query_point(
+        tree,
+        packed[pos],
+        distances[row],
+        indices[row],
+        stack,
+        bounds,
+        packed,
+        scratch,
+        home,
+        columns,
+    )
+    for col in range(indices.shape[1]):
+        idx = indices[row, col]
+        if idx >= 0:
+            indices[row, col] = tree.idx_array[idx]
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -685,32 +1107,20 @@ def _packed_self_query(tree, k):
     n = len(packed)
     distances = np.empty((n, k), dtype=np.float32)
     indices = np.empty((n, k), dtype=np.int32)
-    first_leaf = len(tree.is_leaf) // 2
+    n_leaves = (len(tree.is_leaf) + 1) // 2
     max_size = 0
-    for leaf in range(first_leaf, len(tree.is_leaf)):
+    for rank in range(n_leaves):
+        leaf = _leaf_at(tree, rank)
         max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
-    for leaf in numba.prange(first_leaf, len(tree.is_leaf)):
+    for rank in numba.prange(n_leaves):
+        leaf = _leaf_at(tree, rank)
         stack = np.empty(_STACK_SIZE, np.int32)
         bounds = np.empty(_STACK_SIZE, np.float32)
         scratch = np.empty(max_size, np.float32)
         for pos in range(tree.idx_start[leaf], tree.idx_end[leaf]):
-            row = tree.idx_array[pos]
-            distances[row, :] = np.inf
-            indices[row, :] = -1
-            _query_point(
-                tree,
-                packed[pos],
-                distances[row],
-                indices[row],
-                stack,
-                bounds,
-                packed,
-                scratch,
+            _packed_row(
+                tree, packed, pos, distances, indices, stack, bounds, scratch, None
             )
-            for col in range(k):
-                idx = indices[row, col]
-                if idx >= 0:
-                    indices[row, col] = tree.idx_array[idx]
     return distances, indices
 
 

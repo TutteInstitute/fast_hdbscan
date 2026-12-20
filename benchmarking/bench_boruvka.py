@@ -6,7 +6,9 @@ project root with a copy of the main checkout in ../main:
     python benchmarking/bench_boruvka.py --source ../main --save refs --output main.json
     python benchmarking/bench_boruvka.py --check refs --output phase1.json
 
-Use --native on the second run to include quitefastmst >= 0.9.1 on one thread.
+To compare point and leaf searches in this checkout, run with --save refs
+and then --algorithm boruvka_sesqui --check refs, using different output paths.
+Use --native to include quitefastmst >= 0.9.1 on one thread.
 The optional native comparison uses M=k, so it also produces neighbor data.
 Use --knn to time the initial neighbor pass separately on a prebuilt tree.
 Both checkouts use the same tree geometry for that comparison. It includes
@@ -77,6 +79,9 @@ def main():
         "--source", type=Path, default=Path(__file__).resolve().parents[1]
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--algorithm", choices=["boruvka", "boruvka_sesqui"], default="boruvka"
+    )
     parser.add_argument("--n", type=int, default=50_000)
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
@@ -120,7 +125,7 @@ def main():
     if any(k < 1 or k >= args.n for _, _, k in cases):
         parser.error("min_samples must be positive and smaller than --n")
     if args.native and any(dim < 2 or dim > 20 for _, dim, _ in cases):
-        parser.error("the native single-tree benchmark supports 2 to 20 dimensions")
+        parser.error("the native KD-tree benchmark supports 2 to 20 dimensions")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     sys.path.insert(0, str(args.source.resolve()))
@@ -131,6 +136,7 @@ def main():
 
     metadata = dict(
         source=str(args.source.resolve()),
+        algorithm=args.algorithm,
         platform=platform.platform(),
         python=platform.python_version(),
         numpy=np.__version__,
@@ -144,6 +150,9 @@ def main():
 
         quitefastmst.omp_set_num_threads(1)
         metadata["quitefastmst"] = quitefastmst.__version__
+        metadata["native_algorithm"] = (
+            "sesqui_kd_tree" if args.algorithm == "boruvka_sesqui" else "single_kd_tree"
+        )
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
     results = []
@@ -155,15 +164,30 @@ def main():
                 metadata["threading_layer"] = numba.threading_layer()
                 name = f"{kind}-{args.n}-{dim}d-k{k}-t{threads}-s{seed}"
                 calls = {
-                    "mst": lambda: compute_minimum_spanning_tree(x, min_samples=k),
-                    "fit": lambda: HDBSCAN(min_samples=k, min_cluster_size=15).fit(x),
+                    "mst": lambda: compute_minimum_spanning_tree(
+                        x, min_samples=k, algorithm=args.algorithm
+                    ),
+                    "fit": lambda: HDBSCAN(
+                        min_samples=k, min_cluster_size=15, algorithm=args.algorithm
+                    ).fit(x),
                 }
                 if args.knn:
-                    leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
-                    tree = build_kdtree(x, leaf_size=leaf_size)
+                    leaf_query = args.algorithm == "boruvka_sesqui" and hasattr(
+                        boruvka, "_leaf_self_query"
+                    )
+                    if leaf_query and hasattr(boruvka, "_build_sesqui_tree"):
+                        tree = boruvka._build_sesqui_tree(x, k)
+                    else:
+                        leaf_size = 10 if dim <= 3 else 20 if dim <= 5 else 40
+                        tree = build_kdtree(x, leaf_size=leaf_size)
                     if hasattr(boruvka, "_query_neighbors"):
                         width = min(args.n, boruvka._query_width(k, dim))
-                        calls["knn"] = lambda: boruvka._query_neighbors(tree, width)
+                        if leaf_query:
+                            calls["knn"] = lambda: boruvka._query_neighbors(
+                                tree, width, True
+                            )
+                        else:
+                            calls["knn"] = lambda: boruvka._query_neighbors(tree, width)
                     else:
                         width = k + 1
                         calls["knn"] = lambda: parallel_tree_query(
@@ -171,7 +195,7 @@ def main():
                         )
                 if args.native and threads == 1:
                     calls["native"] = lambda: quitefastmst.mst_euclid(
-                        x, M=k, algorithm="single_kd_tree"
+                        x, M=k, algorithm=metadata["native_algorithm"]
                     )
                 times = measure(calls, args.repeats, seed)
                 row = dict(
@@ -186,7 +210,13 @@ def main():
                 )
                 if args.knn:
                     row["retained_neighbors"] = width - 1
-                    if hasattr(boruvka, "_self_query_mode"):
+                    if leaf_query and dim <= 5 and width <= boruvka._SELF_QUERY_WIDTH:
+                        row["knn_algorithm"] = (
+                            "adaptive_leaf_kd_tree"
+                            if hasattr(tree, "leaves")
+                            else "leaf_kd_tree"
+                        )
+                    elif hasattr(boruvka, "_self_query_mode"):
                         mode = boruvka._self_query_mode(tree, width)
                         row["knn_algorithm"] = {
                             boruvka._PACKED_QUERY: "kd_tree",

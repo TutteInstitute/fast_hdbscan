@@ -58,6 +58,39 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
+For dense Euclidean data, you can try the experimental leaf-query MST backend
+with ``HDBSCAN(algorithm="boruvka_sesqui")`` or ``PLSCAN(algorithm="boruvka_sesqui")``.
+In up to five dimensions the initial neighbor search usually starts in
+each point's own KD-tree leaf. Points in that leaf share pairwise distances.
+When ties could change the neighbor order, the search starts at the root.
+In 2D and 3D, each worker uses SIMD to update short sorted neighbor lists
+in a private buffer of 16 entries, including the query point. Equal
+distances retain their visit order.
+For unweighted data in 4D (``min_samples`` up to 9) and 5D (up to 15),
+the same variable-depth tree serves both the neighbor search and the MST.
+It splits wide boxes at their midpoint and uses the local mean near the
+leaves. Equal-distance ties can resolve differently from the balanced
+tree, which can affect membership probabilities. In 4D and 5D the neighbor
+search screens eight candidates at a time, then checks surviving
+distances exactly in leaf order. The 5D screen uses a temporary copy
+grouped by coordinate (20 extra bytes per point, shared across workers).
+Changing the number of workers preserves neighbor and edge order.
+During MST construction it batches points in leaves
+that belong to a single component and finds one outgoing edge per batch.
+Late in the search, mixed leaves can supply distance bounds for both ends
+of an edge before workers search the remaining leaves. A component can
+also skip a whole subtree when every point outside the component has a
+lower bound at least as large as its best known outgoing edge weight.
+In higher dimensions points share a traversal and keep individual search radii.
+This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
+The default remains ``algorithm="boruvka"``.
+
+Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
+from every MST backend by weight, then by the first and second endpoints
+as stored. This preserves HDBSCAN's existing tie order. Earlier versions
+of PLSCAN sorted by weight alone, so equal-weight edges can now lead to
+different cluster memberships, strengths, or numbers of layers.
+
 The first import of the package will take a while, as numba functions will be compiled for the first time. 
 These functions are cached by default; you can tell numba to ignore the cache by setting the environment variable ``FAST_HDBSCAN_NUMBA_CACHE`` to 'false'.
 

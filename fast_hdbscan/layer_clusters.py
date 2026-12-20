@@ -1,6 +1,7 @@
 import numpy as np
 import numba
 
+from .mst_sort import sort_mst_edges
 from .cluster_trees import (
     condense_tree,
     extract_leaves,
@@ -167,7 +168,7 @@ def binary_search_for_n_clusters(
         ),
         reproducible=reproducible,
     )
-    sorted_mst = edges[np.argsort(edges.T[2])]
+    sorted_mst = sort_mst_edges(edges)
     uncondensed_tree = mst_to_linkage_tree(sorted_mst)
 
     n_samples = data.shape[0]
@@ -400,7 +401,7 @@ def build_cluster_layers(
     if mean_core_distance > min_core_distance and np.isfinite(mean_core_distance):
         edges[:, 2] -= min_core_distance
         edges[:, 2] /= mean_core_distance - min_core_distance
-    sorted_mst = edges[np.argsort(edges.T[2])]
+    sorted_mst = sort_mst_edges(edges)
     uncondensed_tree = mst_to_linkage_tree(sorted_mst)
     if verbose:
         print("MST to linkage tree complete.")
