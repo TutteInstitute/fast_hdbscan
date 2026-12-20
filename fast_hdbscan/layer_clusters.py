@@ -3,6 +3,7 @@ import numba
 
 from .mst_sort import sort_mst_edges
 from .cluster_trees import (
+    cluster_deaths,
     condense_tree,
     extract_leaves,
     get_cluster_label_vector,
@@ -13,7 +14,7 @@ from .cluster_trees import (
 from .numba_kdtree import build_kdtree
 from .boruvka import parallel_boruvka
 
-from typing import NewType, List, Tuple, Dict, Optional
+from typing import NewType, List, Tuple, Dict
 
 from .variables import NUMBA_CACHE
 
@@ -28,8 +29,6 @@ ClusterTree = NewType("ClusterTree", Dict[Tuple[int, int], List[Tuple[int, int]]
     ["intp[:](float32[::1])", "intp[:](float64[::1])"],
     locals={
         "midpoints": numba.types.intp[::1],
-        "left_edges": numba.types.intp[::1],
-        "right_edges": numba.types.intp[::1],
         "m": numba.types.uint32,
         "i": numba.types.uint32,
     },
@@ -41,8 +40,6 @@ ClusterTree = NewType("ClusterTree", Dict[Tuple[int, int], List[Tuple[int, int]]
 def find_peaks(x):
     # Preallocate, there can't be more maxima than half the size of `x`
     midpoints = np.empty(x.shape[0] // 2, dtype=np.intp)
-    left_edges = np.empty(x.shape[0] // 2, dtype=np.intp)
-    right_edges = np.empty(x.shape[0] // 2, dtype=np.intp)
     m = 0  # Pointer to the end of valid area in allocated arrays
 
     i = 1  # Pointer to current sample, first one can't be maxima
@@ -58,9 +55,7 @@ def find_peaks(x):
 
             # Maxima is found if next unequal sample is smaller than x[i]
             if x[i_ahead] < x[i]:
-                left_edges[m] = i
-                right_edges[m] = i_ahead - 1
-                midpoints[m] = (left_edges[m] + right_edges[m]) // 2
+                midpoints[m] = (i + i_ahead - 1) // 2
                 m += 1
                 # Skip samples that can't be maximum
                 i = i_ahead
@@ -70,83 +65,70 @@ def find_peaks(x):
 
 
 @numba.njit(cache=NUMBA_CACHE)
+def _leaf_counts(linkage):
+    """Leaf counts for unweighted condensation at sizes 2 through n // 2."""
+    n = len(linkage) + 1
+    upper = n // 2
+    counts = np.zeros(upper + 1, dtype=np.intp)
+    # The root contributes one leaf. Each split adds one more precisely
+    # when both children survive. Such a split cannot be inside a pruned
+    # branch, since every ancestor contains at least those two children.
+    counts[upper] = 1
+    for i in range(len(linkage)):
+        left = int(linkage[i, 0])
+        right = int(linkage[i, 1])
+        if left >= n and right >= n:
+            size = min(linkage[left - n, 3], linkage[right - n, 3])
+            # Match the float32 size comparison in condense_tree.
+            counts[min(int(np.float32(size)), upper)] += 1
+    for size in range(upper - 1, 1, -1):
+        counts[size] += counts[size + 1]
+    return counts
+
+
 def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples):
-    lower_bound_min_cluster_size = 2
-    upper_bound_min_cluster_size = n_samples // 2
-    mid_min_cluster_size = int(
-        round((lower_bound_min_cluster_size + upper_bound_min_cluster_size) / 2.0)
-    )
-    min_n_clusters = 0
-
-    upper_tree = condense_tree(uncondensed_tree, upper_bound_min_cluster_size)
-    leaves = extract_leaves(upper_tree)
-    upper_n_clusters = len(leaves)
-
-    lower_tree = condense_tree(uncondensed_tree, lower_bound_min_cluster_size)
-    leaves = extract_leaves(lower_tree)
-    lower_n_clusters = len(leaves)
-
-    while upper_bound_min_cluster_size - lower_bound_min_cluster_size > 1:
-        mid_min_cluster_size = int(
-            round((lower_bound_min_cluster_size + upper_bound_min_cluster_size) / 2.0)
-        )
-        if (
-            mid_min_cluster_size == lower_bound_min_cluster_size
-            or mid_min_cluster_size == upper_bound_min_cluster_size
-        ):
-            break
-        mid_tree = condense_tree(uncondensed_tree, mid_min_cluster_size)
-        leaves = extract_leaves(mid_tree)
-        mid_n_clusters = len(leaves)
-
-        if mid_n_clusters < approx_n_clusters:
-            upper_bound_min_cluster_size = mid_min_cluster_size
-            upper_n_clusters = mid_n_clusters
-        elif mid_n_clusters >= approx_n_clusters:
-            lower_bound_min_cluster_size = mid_min_cluster_size
-            lower_n_clusters = mid_n_clusters
-
-    if abs(lower_n_clusters - approx_n_clusters) < abs(
-        upper_n_clusters - approx_n_clusters
-    ):
-        lower_tree = condense_tree(uncondensed_tree, lower_bound_min_cluster_size)
-        leaves = extract_leaves(lower_tree)
-        clusters = get_cluster_label_vector(lower_tree, leaves, 0.0, n_samples)
-        strengths = get_point_membership_strength_vector(lower_tree, leaves, clusters)
-        return leaves, clusters, strengths
-    elif abs(lower_n_clusters - approx_n_clusters) > abs(
-        upper_n_clusters - approx_n_clusters
-    ):
-        upper_tree = condense_tree(uncondensed_tree, upper_bound_min_cluster_size)
-        leaves = extract_leaves(upper_tree)
-        clusters = get_cluster_label_vector(upper_tree, leaves, 0.0, n_samples)
-        strengths = get_point_membership_strength_vector(upper_tree, leaves, clusters)
-        return leaves, clusters, strengths
+    # Only the histogram and array passes need JIT compilation. Dispatch
+    # them just as in the default fit so both paths share the same kernels.
+    approx_n_clusters = int(approx_n_clusters)
+    lower = 2
+    upper = n_samples // 2
+    if upper < lower:
+        # Size one has different singleton handling.
+        lower_tree = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
+        upper_tree = condense_tree(uncondensed_tree, upper, lambda_method="hdbscan")
+        lower_count = len(extract_leaves(lower_tree))
+        upper_count = len(extract_leaves(upper_tree))
     else:
-        lower_tree = condense_tree(uncondensed_tree, lower_bound_min_cluster_size)
-        lower_leaves = extract_leaves(lower_tree)
-        lower_clusters = get_cluster_label_vector(
-            lower_tree, lower_leaves, 0.0, n_samples
-        )
-        upper_tree = condense_tree(uncondensed_tree, upper_bound_min_cluster_size)
-        upper_leaves = extract_leaves(upper_tree)
-        upper_clusters = get_cluster_label_vector(
-            upper_tree, upper_leaves, 0.0, n_samples
-        )
+        counts = _leaf_counts(uncondensed_tree)
+        while upper - lower > 1:
+            mid = int(round((lower + upper) / 2.0))
+            if counts[mid] < approx_n_clusters:
+                upper = mid
+            else:
+                lower = mid
+        lower_count = int(counts[lower])
+        upper_count = int(counts[upper])
 
-        if np.sum(lower_clusters >= 0) > np.sum(upper_clusters >= 0):
-            strengths = get_point_membership_strength_vector(
-                lower_tree, lower_leaves, lower_clusters
-            )
-            return lower_leaves, lower_clusters, strengths
-        else:
-            strengths = get_point_membership_strength_vector(
-                upper_tree, upper_leaves, upper_clusters
-            )
-            return upper_leaves, upper_clusters, strengths
+    # Keep the original tie break: more non-noise points wins, then the
+    # larger size. Only the final one or two candidates need point labels.
+    lower_error = abs(lower_count - approx_n_clusters)
+    upper_error = abs(upper_count - approx_n_clusters)
+    size = lower if lower_error < upper_error else upper
+    tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan")
+    leaves = extract_leaves(tree)
+    labels = get_cluster_label_vector(tree, leaves, 0.0, n_samples)
+    if lower_error == upper_error and lower != upper:
+        other = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
+        other_leaves = extract_leaves(other)
+        other_labels = get_cluster_label_vector(other, other_leaves, 0.0, n_samples)
+        if np.count_nonzero(other_labels >= 0) > np.count_nonzero(labels >= 0):
+            tree, leaves, labels = other, other_leaves, other_labels
+    strengths = get_point_membership_strength_vector(
+        tree, leaves, labels, cluster_deaths(tree)
+    )
+    return leaves, labels, strengths
 
 
-# @numba.njit(cache=NUMBA_CACHE)
 def binary_search_for_n_clusters(
     data,
     approx_n_clusters,
@@ -212,10 +194,15 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size):
     return size_births, size_deaths, parents, lambda_deaths
 
 
-@numba.njit(cache=NUMBA_CACHE)
 def compute_total_persistence(births, deaths, lambda_deaths):
-    # maintain left-open (birth, death] interval!
+    # Use NumPy's existing sort instead of compiling a separate unique kernel.
     sizes = np.unique(births)
+    return sizes, _sum_persistence(births, deaths, lambda_deaths, sizes)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _sum_persistence(births, deaths, lambda_deaths, sizes):
+    # Active at sizes in [birth, death). Keep accumulation in cluster order.
     total_persistence = np.zeros(sizes.shape[0], dtype=np.float32)
 
     for i in range(1, len(births)):
@@ -226,29 +213,18 @@ def compute_total_persistence(births, deaths, lambda_deaths):
         if death <= birth:
             continue
 
-        # Manual binary search for birth_idx
-        birth_idx = 0
-        for j in range(len(sizes)):
-            if sizes[j] >= birth:
-                birth_idx = j
-                break
+        # Most intervals start at the minimum size. Stop at the end of
+        # the interval as we accumulate, avoiding a separate death lookup.
+        k = 0 if birth == sizes[0] else np.searchsorted(sizes, birth)
+        value = (death - birth) * lambda_death
+        while k < len(sizes) and sizes[k] < death:
+            total_persistence[k] += value
+            k += 1
 
-        # Manual binary search for death_idx
-        death_idx = len(sizes)
-        for j in range(len(sizes)):
-            if sizes[j] >= death:
-                death_idx = j
-                break
-
-        # Update persistence values
-        for k in range(birth_idx, death_idx):
-            total_persistence[k] += (death - birth) * lambda_death
-
-    return sizes, total_persistence
+    return total_persistence
 
 
-@numba.njit(cache=NUMBA_CACHE)
-def extract_clusters_by_id(condensed_tree, selected_ids):
+def extract_clusters_by_id(condensed_tree, selected_ids, deaths=None):
     labels = get_cluster_label_vector(
         condensed_tree,
         selected_ids,
@@ -256,50 +232,23 @@ def extract_clusters_by_id(condensed_tree, selected_ids):
         n_samples=condensed_tree.parent[0],
     )
     strengths = get_point_membership_strength_vector(
-        condensed_tree, selected_ids, labels
+        condensed_tree, selected_ids, labels, deaths
     )
     return labels, strengths
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def jaccard_similarity(set_a_array, set_b_array):
-    # Convert to sets for intersection/union operations
-    intersection_count = 0
-    union_set = set(set_a_array)
-
-    for item in set_b_array:
-        if item in union_set:
-            intersection_count += 1
-        else:
-            union_set.add(item)
-
-    union_count = len(union_set)
-    return intersection_count / union_count if union_count > 0 else 0.0
-
-
-@numba.njit(cache=NUMBA_CACHE)
 def estimate_cluster_similarity(births, deaths, birth_a, birth_b):
-    # Find clusters active at birth_a
-    clusters_a = np.empty(len(births), dtype=np.int64)
-    count_a = 0
+    # Each index is a distinct cluster. Count its membership in the
+    # intersection and union directly instead of materializing two sets.
+    intersection = 0
+    union = 0
     for i in range(len(births)):
-        if births[i] <= birth_a and deaths[i] > birth_a:
-            clusters_a[count_a] = i
-            count_a += 1
-
-    # Find clusters active at birth_b
-    clusters_b = np.empty(len(births), dtype=np.int64)
-    count_b = 0
-    for i in range(len(births)):
-        if births[i] <= birth_b and deaths[i] > birth_b:
-            clusters_b[count_b] = i
-            count_b += 1
-
-    # Trim arrays to actual sizes
-    active_a = clusters_a[:count_a]
-    active_b = clusters_b[:count_b]
-
-    return jaccard_similarity(active_a, active_b)
+        a = (births[i] <= birth_a) & (birth_a < deaths[i])
+        b = (births[i] <= birth_b) & (birth_b < deaths[i])
+        intersection += a & b
+        union += a | b
+    return intersection / union if union else 0.0
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -406,6 +355,7 @@ def build_cluster_layers(
     if verbose:
         print("MST to linkage tree complete.")
         print("Finding optimal resolution layers ...")
+    layer_deaths = None
     if base_n_clusters is not None:
         leaves, clusters, strengths = _binary_search_for_n_clusters(
             uncondensed_tree, base_n_clusters, n_samples=n_samples
@@ -425,8 +375,9 @@ def build_cluster_layers(
         )
         leaves = extract_leaves(condensed_tree)
         clusters = get_cluster_label_vector(condensed_tree, leaves, 0.0, n_samples)
+        layer_deaths = cluster_deaths(condensed_tree)
         strengths = get_point_membership_strength_vector(
-            condensed_tree, leaves, clusters
+            condensed_tree, leaves, clusters, layer_deaths
         )
 
     mask = condensed_tree.child >= n_samples
@@ -468,13 +419,17 @@ def build_cluster_layers(
         max_layers=max_layers - 1,  # Reserve one slot for base layer
     )
 
+    if len(selected_peaks) and layer_deaths is None:
+        layer_deaths = cluster_deaths(condensed_tree)
     for peak in selected_peaks:
         best_birth = sizes[peak]
         persistence = total_persistence[peak]
         selected_clusters = (
             np.where((births <= best_birth) & (deaths > best_birth))[0] + n_samples
         )
-        labels, strengths = extract_clusters_by_id(condensed_tree, selected_clusters)
+        labels, strengths = extract_clusters_by_id(
+            condensed_tree, selected_clusters, layer_deaths
+        )
         cluster_layers.append(labels)
         membership_strength_layers.append(strengths)
         persistence_scores.append(persistence)
@@ -497,34 +452,46 @@ def build_cluster_layers(
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _build_cluster_tree(labels: np.ndarray) -> List[Tuple[int, int, int, int]]:
+def _layer_order(labels):
+    # Keep the Numba argsort tie order in both serial and parallel fits.
+    return np.argsort(labels)
 
-    mapping = [(-1, -1, -1, -1) for _ in range(0)]
-    found = [set([-1]) for _ in range(len(labels))]
-    for upper_layer in range(1, labels.shape[0]):
-        upper_layer_unique_labels = np.unique(labels[upper_layer])
-        for lower_layer in range(upper_layer - 1, -1, -1):
-            upper_cluster_order = np.argsort(labels[upper_layer])
-            cluster_groups = np.split(
-                labels[lower_layer][upper_cluster_order],
-                np.cumsum(np.bincount(labels[upper_layer] + 1))[:-1],
-            )
-            # If there is no noise we are off by one, and need to drop the first cluster group
-            if len(cluster_groups) > upper_layer_unique_labels.shape[0]:
-                cluster_groups = cluster_groups[1:]
-            for i, label in enumerate(upper_layer_unique_labels):
-                if label >= 0:
-                    for child in cluster_groups[i]:
-                        if child >= 0 and child not in found[lower_layer]:
-                            mapping.append((upper_layer, label, lower_layer, child))
-                            found[lower_layer].add(child)
 
-    for lower_layer in range(labels.shape[0] - 1, -1, -1):
-        for child in range(labels[lower_layer].max() + 1):
-            if child >= 0 and child not in found[lower_layer]:
-                mapping.append((labels.shape[0], 0, lower_layer, child))
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _order_layers(orders):
+    for i in numba.prange(len(orders)):
+        order = _layer_order(orders[i])
+        for j in range(len(order)):
+            orders[i, j] = order[j]
 
-    return mapping
+
+@numba.njit(cache=NUMBA_CACHE)
+def _layer_children(upper, lower, order, seen, remaining):
+    # The first overlapping parent in the nearest coarser layer wins.
+    pairs = []
+    for point in order:
+        child = lower[point]
+        if child >= 0 and not seen[child]:
+            pairs.append((upper[point], child))
+            seen[child] = True
+            if len(pairs) == remaining:
+                break
+    return pairs
+
+
+def _layer_orders(labels):
+    if len(labels) < 3 or len(labels[0]) < 10000 or numba.get_num_threads() == 1:
+        for layer in labels[1:]:
+            yield _layer_order(layer)
+        return
+
+    # Use the batch copy as the output buffer. Keeping lists on the Python
+    # side avoids compiling typed-list constructors in every new process.
+    batch = min(numba.get_num_threads(), 4)
+    for start in range(1, len(labels), batch):
+        orders = np.array(labels[start : start + batch], dtype=np.intp)
+        _order_layers(orders)
+        yield from orders
 
 
 def build_layer_cluster_tree(
@@ -544,12 +511,30 @@ def build_layer_cluster_tree(
         A dictionary where the keys are tuples representing the parent cluster (layer, cluster index)
         and the values are lists of tuples representing the child clusters (layer, cluster index).
     """
+    if len(labels) == 0 or any(len(layer) != len(labels[0]) for layer in labels):
+        raise ValueError("Expected one or more label arrays of equal length")
+
     result: ClusterTree = {}
-    raw_mapping = _build_cluster_tree(np.vstack(labels))
-    for parent_layer, parent_cluster, child_layer, child_cluster in raw_mapping:
-        parent_name = (parent_layer, parent_cluster)
-        if parent_name in result:
-            result[parent_name].append((child_layer, child_cluster))
-        else:
-            result[parent_name] = [(child_layer, child_cluster)]
+    remaining = [int(layer.max()) + 1 for layer in labels]
+    found = [np.zeros(count, dtype=np.bool_) for count in remaining]
+    for upper, order in enumerate(_layer_orders(labels), start=1):
+        # Skip the sorted noise prefix once for all finer layers.
+        start = np.searchsorted(labels[upper], 0, sorter=order)
+        order = order[start:]
+        for lower in range(upper - 1, -1, -1):
+            if remaining[lower] == 0:
+                continue
+            pairs = _layer_children(
+                labels[upper], labels[lower], order, found[lower], remaining[lower]
+            )
+            remaining[lower] -= len(pairs)
+            for parent, child in pairs:
+                result.setdefault((upper, parent), []).append((lower, child))
+
+    root = (len(labels), 0)
+    for lower in range(len(labels) - 1, -1, -1):
+        if remaining[lower]:
+            result.setdefault(root, []).extend(
+                (lower, int(child)) for child in np.flatnonzero(~found[lower])
+            )
     return result
