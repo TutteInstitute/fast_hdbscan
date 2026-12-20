@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import cdist
 
+import fast_hdbscan.boruvka as boruvka
 from fast_hdbscan.boruvka import (
     _component_projections,
     _projection_fringe,
@@ -137,6 +138,39 @@ def test_insufficient_weight_uses_full_query_radius():
     )
     assert neighbors.shape == (len(x), 6)
     np.testing.assert_array_equal(cores, np.maximum(x[:, 0], 22 - x[:, 0]))
+
+
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
+def test_six_positive_weights_reach_threshold(algorithm):
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(100, 2))
+    x[-6:] += 20
+    weights = np.zeros(len(x), dtype=np.float32)
+    weights[-6:] = 1
+    _check_exact(x, 5, weights, algorithm)
+
+
+def test_weighted_retries_share_positive_only_tree(monkeypatch):
+    x = np.arange(100, dtype=np.float32)[:, None]
+    weights = np.zeros(len(x), dtype=np.float32)
+    weights[-6:] = 1
+    tree = build_kdtree(x)
+    distances, neighbors = _query_neighbors(tree, 7)
+    builds = []
+    build = boruvka._build_kdtree
+
+    def record_build(data, leaf_size):
+        builds.append(data.copy())
+        return build(data, leaf_size)
+
+    monkeypatch.setattr(boruvka, "_build_kdtree", record_build)
+    cores = boruvka.sample_weight_core_distance.py_func(
+        distances, neighbors, weights, 5, tree
+    )
+    assert len(builds) == 1
+    np.testing.assert_array_equal(builds[0], x[-6:])
+    expected = np.maximum((x[:, 0] - 94) ** 2, (x[:, 0] - 99) ** 2)
+    np.testing.assert_array_equal(cores, expected)
 
 
 @pytest.mark.parametrize("dim", [2, 4, 5])

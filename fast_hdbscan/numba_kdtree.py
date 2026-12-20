@@ -467,12 +467,22 @@ def _introselect(data, idx_array, axis, left, right, nth):
 
 
 def build_kdtree(data, leaf_size=40):
-    n_samples = data.shape[0]
-    n_features = data.shape[1]
     data = data.astype(np.float32, order="C")
 
     if leaf_size < 1:
         raise ValueError("leaf_size must be greater than or equal to 1")
+    tree, n_levels = _allocate_kdtree(data, leaf_size)
+    if len(data) >= 16384 and numba.get_num_threads() > 1:
+        _build_parallel(tree, n_levels)
+    else:
+        _build_serial(tree)
+    return tree
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _allocate_kdtree(data, leaf_size):
+    n_samples = data.shape[0]
+    n_features = data.shape[1]
 
     # determine number of levels in the tree, and from this
     # the number of nodes in the tree.  This results in leaf nodes
@@ -498,10 +508,13 @@ def build_kdtree(data, leaf_size=40):
         is_leaf_array,
         node_bounds,
     )
-    if n_samples >= 16384 and numba.get_num_threads() > 1:
-        _build_parallel(tree, n_levels)
-    else:
-        _build_serial(tree)
+    return tree, n_levels
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _build_kdtree(data, leaf_size):
+    tree, _ = _allocate_kdtree(data, leaf_size)
+    _build_serial(tree)
     return tree
 
 
