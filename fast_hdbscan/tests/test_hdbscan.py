@@ -214,6 +214,24 @@ def test_hdbscan_max_cluster_size():
             assert np.sum(model.labels_ == label) <= 30
 
 
+@pytest.mark.parametrize("allow_single_cluster", [False, True])
+def test_hdbscan_max_cluster_size_leaves_one_cluster(allow_single_cluster):
+    # The grid is larger than max_cluster_size and never splits, so the tight
+    # blob is the only cluster EOM can select. The grid is noise, as in
+    # hdbscan; this used to raise KeyError.
+    tight, _ = make_blobs(
+        n_samples=20, centers=[[0.0, 0.0]], cluster_std=0.1, random_state=0
+    )
+    grid = np.stack(np.meshgrid(np.arange(10.0), np.arange(10.0)), -1).reshape(-1, 2)
+    model = HDBSCAN(
+        min_cluster_size=10,
+        max_cluster_size=50,
+        allow_single_cluster=allow_single_cluster,
+    ).fit(np.vstack([tight, grid + 20.0]))
+    assert_array_equal(model.labels_, [0] * 20 + [-1] * 100)
+    assert np.all(model.probabilities_[20:] == 0.0)
+
+
 def test_hdbscan_persistence_threshold():
     model = HDBSCAN(
         min_cluster_size=5,
