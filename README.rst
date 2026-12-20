@@ -257,18 +257,37 @@ different cluster memberships, strengths, or numbers of layers.
 The first import of the package will take a while, as numba functions will be compiled for the first time. 
 These functions are cached by default; you can tell numba to ignore the cache by setting the environment variable ``FAST_HDBSCAN_NUMBA_CACHE`` to 'false'.
 
-Aternatively, you can use the ``PLSCAN`` class to perform automated multiscale clustering:
+Use ``PLSCAN`` to find clusters at multiple resolutions and select a primary
+labelling automatically.
 
 .. code:: python
 
     import fast_hdbscan
     from sklearn.datasets import make_blobs
 
-    data, _ = make_blobs(1000)
+    data, _ = make_blobs(1000, random_state=42)
 
     clusterer = fast_hdbscan.PLSCAN()
     cluster_labels = clusterer.fit_predict(data)
-    print(len(clusterer.cluster_layers_)) # number of layers found -- each layer is a layering at a different resolution
+    print(len(clusterer.cluster_layers_))
+    print(clusterer.best_layer_index_)
+
+PLSCAN now defaults to ``persistence_measure="size"``. Each non-root
+cluster contributes its lifetime ``death - birth`` at every minimum cluster
+size where it is active (``birth <= size < death``). For density weighting,
+use ``PLSCAN(persistence_measure="weighted")``. This multiplies the entire
+lifetime by the split weight ``exp(-1 / lambda_val)``. Version 0.3.4 applied
+that weight only to the birth term, so results can change in either mode.
+Both measures are independent of the ``sample_weight`` argument to ``fit``.
+
+``min_cluster_sizes_`` and ``total_persistence_`` give the score at each
+birth or death threshold. PLSCAN selects the global maximum before filtering
+other peaks for diversity. Ties favor the smallest threshold. With
+``max_layers=1``, the selected layer gets the only slot. With more slots,
+the original base layer is also kept. If there is no positive score, PLSCAN
+returns the base layer alone. Layers are ordered by decreasing cluster count.
+``best_layer_index_`` identifies the entry used for both ``labels_`` and
+``membership_strengths_``.
 
 ------------
 Installation
