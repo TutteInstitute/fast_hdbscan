@@ -65,12 +65,13 @@ def _project_to_2d(data):
 
 
 def _get_leaves(condensed_tree):
-    cluster_tree = condensed_tree[condensed_tree['child_size'] > 1]
+    # Point IDs precede the root. Their weights can be larger than one.
+    root = condensed_tree['parent'].min()
+    cluster_tree = condensed_tree[condensed_tree['child'] >= root]
     if cluster_tree.shape[0] == 0:
         # Return the only cluster, the root
-        return [condensed_tree['parent'].min()]
+        return [root]
 
-    root = cluster_tree['parent'].min()
     parents = np.ascontiguousarray(cluster_tree['parent'], dtype=np.int64)
     children = np.ascontiguousarray(cluster_tree['child'], dtype=np.int64)
     return list(_leaves_in_dfs_order(parents, children, np.int64(root)))
@@ -86,16 +87,22 @@ class CondensedTree(object):
         The raw numpy rec array version of the condensed tree as produced
         internally by fast_hdbscan.
 
-    cluster_selection_method : string, optional (default 'eom')
-        The method of selecting clusters. One of 'eom' or 'leaf'
+    labels : array of int
+        Cluster label of each point, with -1 for noise.
 
-    allow_single_cluster : Boolean, optional (default False)
-        Whether to allow the root cluster as the only selected cluster
+    selected_clusters : array of int, optional
+        Cluster node IDs selected during fitting. If omitted, infer the
+        highlighted nodes from point labels and their parents.
 
     """
-    def __init__(self, condensed_tree_array, labels):
+    def __init__(self, condensed_tree_array, labels, *, selected_clusters=None):
         self._raw_tree = condensed_tree_array
         self._labels = labels
+        self._selected_clusters = selected_clusters
+
+    def _has_non_unit_weights(self):
+        tree = self._raw_tree
+        return np.any((tree['child'] < tree['parent'].min()) & (tree['child_size'] != 1))
 
     def get_plot_data(self,
                       leaf_separation=1,
@@ -111,8 +118,8 @@ class CondensedTree(object):
                           dendrogram. (default 1)
 
         log_size : boolean, optional
-                   Use log scale for the 'size' of clusters (i.e. number of
-                   points in the cluster at a given lambda value).
+                   Use log(count) for unit weights and log(1 + total weight)
+                   when any point has a non-unit weight.
                    (default False)
 
         max_rectangles_per_icicle : int, optional
@@ -161,7 +168,7 @@ class CondensedTree(object):
 
         for cluster in range(last_leaf, root - 1, -1):
             split = children_of(cluster)
-            split = split[split['child_size'] > 1]
+            split = split[split['child'] >= root]
             if len(split['child']) > 1:
                 left_child, right_child = split['child']
                 cluster_x_coords[cluster] = np.mean([cluster_x_coords[left_child],
@@ -179,28 +186,30 @@ class CondensedTree(object):
 
         cluster_bounds = {}
 
-        scaling = np.sum(self._raw_tree[self._raw_tree['parent'] == root]['child_size'])
+        scaling = np.sum(children_of(root)['child_size'], dtype=np.float64)
 
         if log_size:
-            scaling = np.log(scaling)
+            # Retain the original count scale for unit weights. log1p also
+            # gives zero and fractional masses finite, non-negative widths.
+            log_mass = np.log1p if self._has_non_unit_weights() else np.log
+            scaling = log_mass(scaling)
 
         for c in range(last_leaf, root - 1, -1):
 
             cluster_bounds[c] = [0, 0, 0, 0]
 
             c_children = children_of(c)
-            current_size = np.sum(c_children['child_size'])
+            mass = np.sum(c_children['child_size'], dtype=np.float64)
+            current_size = log_mass(mass) if log_size else mass
             current_lambda = cluster_y_coords[c]
             cluster_max_size = current_size
             cluster_max_lambda = c_children['lambda_val'].max()
             cluster_min_size = np.sum(
                 c_children[c_children['lambda_val'] ==
-                           cluster_max_lambda]['child_size'])
+                           cluster_max_lambda]['child_size'], dtype=np.float64)
 
             if log_size:
-                current_size = np.log(current_size)
-                cluster_max_size = np.log(cluster_max_size)
-                cluster_min_size = np.log(cluster_min_size)
+                cluster_min_size = log_mass(cluster_min_size)
 
             total_size_change = float(cluster_max_size - cluster_min_size)
             step_size_change = total_size_change / max_rectangle_per_icicle
@@ -224,27 +233,20 @@ class CondensedTree(object):
                     bar_widths.append(last_step_size)
                     last_step_size = current_size
                     last_step_lambda = current_lambda
-                if log_size:
-                    exp_size = np.exp(current_size) - row['child_size']
-                    # Ensure we don't try to take log of zero
-                    if exp_size > 0.01:
-                        current_size = np.log(np.exp(current_size) - row['child_size'])
-                    else:
-                        current_size = 0.0
-                else:
-                    current_size -= row['child_size']
+                mass = max(0.0, mass - row['child_size'])
+                current_size = log_mass(mass) if log_size and mass > 0 else mass
                 current_lambda = row['lambda_val']
 
         # Finally we need the horizontal lines that occur at cluster splits.
         line_xs = []
         line_ys = []
 
-        for row in self._raw_tree[self._raw_tree['child_size'] > 1]:
+        for row in self._raw_tree[self._raw_tree['child'] >= root]:
             parent = row['parent']
             child = row['child']
             child_size = row['child_size']
             if log_size:
-                child_size = np.log(child_size)
+                child_size = log_mass(child_size)
             sign = np.sign(cluster_x_coords[child] - cluster_x_coords[parent])
             line_xs.append([
                 cluster_x_coords[parent] * scaling,
@@ -266,13 +268,21 @@ class CondensedTree(object):
         }
 
     def _select_clusters(self):
-        points_tree = self._raw_tree[self._raw_tree["child_size"] == 1]
-        
+        # A selected cluster can split without any points falling out of it
+        # directly. Its ID then never appears as the parent of a point row.
+        if self._selected_clusters is not None:
+            labels = np.unique(self._labels)
+            return np.sort(self._selected_clusters)[labels[labels >= 0]].tolist()
+
+        points_tree = self._raw_tree[self._raw_tree["child"] < len(self._labels)]
+        if not len(points_tree):
+            return []
+
         # Find lowest cluster segment id for each cluster label
         segments = points_tree['parent']
         labels = self._labels[points_tree['child']]
         order = np.argsort(labels)
-        groups = np.split(segments[order], np.flatnonzero(np.diff(labels[order]) != 0) + 1)        
+        groups = np.split(segments[order], np.flatnonzero(np.diff(labels[order]) != 0) + 1)
         return [
             groups[label].min() for label in range(int(labels[order[0]] == -1), len(groups))
         ]
@@ -283,11 +293,11 @@ class CondensedTree(object):
              max_rectangles_per_icicle=20):
         """Use matplotlib to plot an 'icicle plot' dendrogram of the condensed tree.
 
-        Effectively this is a dendrogram where the width of each cluster bar is
-        equal to the number of points (or log of the number of points) in the cluster
-        at the given lambda value. Thus bars narrow as points progressively drop
-        out of clusters. The make the effect more apparent the bars are also colored
-        according the the number of points (or log of the number of points).
+        The width and color of each bar reflect the total sample weight in
+        the cluster at a given lambda value. With unit weights this is the
+        number of points. Bars narrow as points drop out of the cluster.
+        Bars with infinite lambda extend just past the largest finite lambda
+        for display. The tree and ``get_plot_data()`` retain the original values.
 
         Parameters
         ----------
@@ -325,8 +335,8 @@ class CondensedTree(object):
                    of cluster sizes as per the colormap.
 
         log_size : boolean, optional (default False)
-                   Use log scale for the 'size' of clusters (i.e. number of
-                   points in the cluster at a given lambda value).
+                   Use log(count) for unit weights and log(1 + total weight)
+                   when any point has a non-unit weight.
 
 
         max_rectangles_per_icicle : int, optional (default 20)
@@ -371,6 +381,18 @@ class CondensedTree(object):
         bar_lefts = bar_centers - bar_widths / 2
         bar_rights = bar_centers + bar_widths / 2
         bar_tops = bar_bottoms + bar_heights
+        line_ys = plot_data['line_ys']
+        # A heavy point can form a cluster by itself and leave at infinity.
+        # Matplotlib drops non-finite vertices, so cap the drawing only.
+        lambda_limit = np.inf
+        lambdas = self._raw_tree['lambda_val']
+        if np.isposinf(lambdas).any():
+            finite_max = lambdas[np.isfinite(lambdas)].max(initial=0.0)
+            lambda_limit = 1.05 * finite_max if finite_max > 0 else 1.0
+            bar_bottoms = np.minimum(bar_bottoms, lambda_limit)
+            bar_tops = np.minimum(bar_tops, lambda_limit)
+            line_ys = np.minimum(line_ys, lambda_limit)
+            warn(f'Infinite lambda values are drawn at {lambda_limit:g}.')
         icicles = PolyCollection(
             [
                 [(left, bottom), (right, bottom), (right, top), (left, top)]
@@ -387,7 +409,7 @@ class CondensedTree(object):
         axis.add_collection(icicles)
 
         splits = LineCollection(
-            [list(zip(xs, ys)) for xs, ys in zip(plot_data['line_xs'], plot_data['line_ys'])],
+            [list(zip(xs, ys)) for xs, ys in zip(plot_data['line_xs'], line_ys)],
             colors='black',
             linewidths=1,
         )
@@ -401,37 +423,21 @@ class CondensedTree(object):
                 raise ImportError('You must have matplotlib.patches available to plot selected clusters.')
 
             chosen_clusters = self._select_clusters()
-            
-            # Extract the chosen cluster bounds. If enough duplicate data points exist in the
-            # data the lambda value might be infinite. This breaks labeling and highlighting
-            # the chosen clusters.
-            cluster_bounds = np.array([ plot_data['cluster_bounds'][c] for c in chosen_clusters ])
-            if not np.isfinite(cluster_bounds).all():
-                warn('Infinite lambda values encountered in chosen clusters.'
-                     ' This might be due to duplicates in the data.')
-
-            # Extract the plot range of the y-axis and set default center and height values for ellipses.
-            # Extremly dense clusters might result in near infinite lambda values. Setting max_height
-            # based on the percentile should alleviate the impact on plotting.
-            plot_range = np.hstack([plot_data['bar_tops'], plot_data['bar_bottoms']])
-            plot_range = plot_range[np.isfinite(plot_range)]
-            mean_y_center = np.mean([np.max(plot_range), np.min(plot_range)])
-            max_height = np.diff(np.percentile(plot_range, q=[10,90]))
+            # Base the minimum ellipse height on the middle 80% of the plot.
+            plot_range = np.hstack([bar_tops - bar_bottoms, bar_bottoms])
+            low, high = np.percentile(plot_range, q=[10, 90])
+            max_height = high - low
 
             for i, c in enumerate(chosen_clusters):
                 c_bounds = plot_data['cluster_bounds'][c]
                 width = (c_bounds[CB_RIGHT] - c_bounds[CB_LEFT])
-                height = (c_bounds[CB_TOP] - c_bounds[CB_BOTTOM])
+                top = min(c_bounds[CB_TOP], lambda_limit)
+                bottom = min(c_bounds[CB_BOTTOM], lambda_limit)
+                height = top - bottom
                 center = (
                     np.mean([c_bounds[CB_LEFT], c_bounds[CB_RIGHT]]),
-                    np.mean([c_bounds[CB_TOP], c_bounds[CB_BOTTOM]]),
+                    (top + bottom) / 2,
                 )
-                
-                # Set center and height to default values if necessary
-                if not np.isfinite(center[1]):
-                    center = (center[0], mean_y_center)
-                if not np.isfinite(height):
-                    height = max_height
 
                 # Ensure the ellipse is visible
                 min_height = 0.1*max_height
@@ -463,10 +469,10 @@ class CondensedTree(object):
 
         if colorbar:
             cb = plt.colorbar(sm, ax=axis)
-            if log_size:
-                cb.ax.set_ylabel('log(Number of points)')
+            if self._has_non_unit_weights():
+                cb.ax.set_ylabel('log(1 + total weight)' if log_size else 'Total weight')
             else:
-                cb.ax.set_ylabel('Number of points')
+                cb.ax.set_ylabel('log(Number of points)' if log_size else 'Number of points')
 
         axis.set_xticks([])
         for side in ('right', 'top', 'bottom'):
@@ -491,12 +497,13 @@ class CondensedTree(object):
         The `parent` and `child` are the ids of the
         parent and child nodes in the tree. Node ids less than the number
         of points in the original dataset represent individual points, while
-        ids greater than the number of points are clusters.
+        ids greater than or equal to the number of points are clusters.
 
         The `lambda_val` value is the value (1/distance) at which the `child`
         node leaves the cluster.
 
-        The `child_size` is the number of points in the `child` node.
+        The `child_size` is the point's weight or the total sample weight
+        of the child cluster. With unit weights it is the number of points.
         """
         try:
             from pandas import DataFrame, Series
@@ -513,10 +520,8 @@ class CondensedTree(object):
         Edge weights in the graph are the lamba values at which child nodes
         'leave' the parent cluster.
 
-        Nodes have a `size` attribute attached giving the number of points
-        that are in the cluster (or 1 if it is a singleton point) at the
-        point of cluster creation (fewer points may be in the cluster at
-        larger lambda values).
+        Each child node has a `size` attribute giving the point's weight
+        or the total sample weight of the cluster at its creation.
         """
         try:
             from networkx import DiGraph, set_node_attributes
