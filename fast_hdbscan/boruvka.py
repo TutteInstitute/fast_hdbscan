@@ -17,6 +17,7 @@ from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
     build_kdtree,
+    _build_kdtree,
     parallel_tree_query,
     _SELF_QUERY_WIDTH,
     _self_query_mode,
@@ -678,21 +679,20 @@ def _merge(disjoint_set, components, targets, lower, best, edges, count):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _retry_weighted_core(tree, i, k, sample_weights, threshold):
+def _retry_weighted_core(data, retry_tree, i, k, sample_weights, threshold):
     # The width bound counts positive weights. Zero-weight points can fill
     # the entire prefix, so search again without them for this core only.
-    distances = np.full(k, np.inf, np.float32)
-    ids = np.full(k, -1, np.int32)
+    distances = np.full(min(k, len(sample_weights)), np.inf, np.float32)
+    ids = np.full(len(distances), -1, np.int32)
     _query_point(
-        tree,
-        tree.data[i],
+        retry_tree,
+        data[i],
         distances,
         ids,
         np.empty(_STACK_SIZE, np.int32),
         np.empty(_STACK_SIZE, np.float32),
-        sample_weights=sample_weights,
     )
-    # Wide queries return a heap. There may be fewer than k positive rows.
+    # Wide queries return a heap.
     total = 0.0
     for pos in np.argsort(distances):
         if ids[pos] < 0:
@@ -702,9 +702,18 @@ def _retry_weighted_core(tree, i, k, sample_weights, threshold):
             return distances[pos]
     # As with a full-width query, clamp an unreachable rank to the last point.
     farthest = np.float32(0)
-    for j in range(len(sample_weights)):
-        farthest = max(farthest, rdist(tree.data[i], tree.data[j]))
+    for j in range(len(data)):
+        farthest = max(farthest, rdist(data[i], data[j]))
     return farthest
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _retry_weighted_cores(data, retry_tree, weights, cores, k, threshold):
+    for i in numba.prange(len(cores)):
+        if cores[i] < 0:
+            cores[i] = _retry_weighted_core(
+                data, retry_tree, i, k, weights, threshold
+            )
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -724,11 +733,21 @@ def sample_weight_core_distance(
             and total_weight < min_samples + 1
             and j < len(sample_weights)
         ):
-            core_distances[i] = _retry_weighted_core(
-                tree, i, j, sample_weights, min_samples + 1
-            )
+            core_distances[i] = -1
         else:
             core_distances[i] = distances[i, j - 1]
+
+    if tree is not None and np.any(core_distances < 0):
+        positive = sample_weights > 0
+        retry_weights = sample_weights[positive]
+        dim = tree.data.shape[1]
+        retry_tree = _build_kdtree(
+            tree.data[positive], 10 if dim <= 3 else 20 if dim <= 5 else 40
+        )
+        _retry_weighted_cores(
+            tree.data, retry_tree, retry_weights, core_distances,
+            neighbors.shape[1], min_samples + 1,
+        )
 
     return core_distances
 
