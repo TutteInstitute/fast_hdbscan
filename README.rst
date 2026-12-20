@@ -58,24 +58,62 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
+Automatic MST selection
+~~~~~~~~~~~~~~~~~~~~~~~
+
 Use ``HDBSCAN(algorithm="auto")`` or ``PLSCAN(algorithm="auto")`` to choose
-between the two exact Borůvka searches for dense Euclidean data through
-30 dimensions. The default remains ``algorithm="boruvka"``, which uses a
-balanced KD-tree and searches for outgoing edges one point at a time.
-Automatic selection switches to the experimental leaf-query backend
-(``"boruvka_sesqui"``) at the following sample counts.
+an MST builder on each fit. The default remains ``algorithm="boruvka"``.
+**Automatic selection can use approximate neighbors.** To require an
+exact KD-tree search for dense Euclidean data, choose
+``algorithm="boruvka_sesqui"`` and leave ``knn_k=None``.
 
-* In 1D–4D, use leaf queries from 1,000 samples.
-* In 5D, use leaf queries from 2,000 samples, or 1,000 if ``min_samples=1``.
-* In 6D–30D, use leaf queries from 192 samples.
+.. code:: python
 
-These cutoffs are the same for weighted and unweighted data and do not
-depend on the worker count. Above 30 dimensions, ``"auto"`` and ``"boruvka"``
-use PyNNDescent for unweighted data and exact point queries for weighted
-data. Precomputed distances, other metrics and explicit ``knn_k`` values
-retain the default dispatch. Cannot-link constraints require ``"kruskal"``.
+    clusterer = fast_hdbscan.HDBSCAN(
+        algorithm="auto", min_samples=9, reproducible=True
+    )
+    labels = clusterer.fit_predict(data)
 
-Both Borůvka backends share the initial neighbor search. In up to five
+Through 30 dimensions, automatic selection first chooses the exact
+point or leaf traversal. It switches from point to leaf queries at
+1,000 rows in 1D–4D, at 2,000 rows in 5D (1,000 for ``min_samples=1``),
+and at 192 rows in 6D–30D.
+
+On Python 3.11 or newer, install ``fast_hdbscan[nndescent]`` to let
+``"auto"`` select ``"boruvka_nndescent"`` in place of the leaf traversal.
+This applies to dense, unweighted Euclidean data with at least 100,000
+rows, 6–30 columns, ``5 <= min_samples <= 16``, no custom metric
+arguments and ``knn_k=None``.
+
+The selector samples 9,216 rows uniformly without replacement. It builds
+a KD-tree on 8,192 of them with ``leaf_size=4`` and uses the remaining
+1,024 as queries. Holding these rows out prevents trivial self-matches.
+The probe counts how many point distances the tree evaluates to find
+each query's nearest neighbor.
+
+The probe starts with up to 256 queries and stops early if the remaining
+queries cannot change the decision. It compares the average number of
+distance evaluations per query with two cutoffs, 120 and 210. If the
+initial score is within 20% of a cutoff, the probe uses all 1,024 queries
+for that check. It selects approximate Borůvka only when both averages
+exceed their respective cutoffs and PyNNDescent 0.8 or newer is available.
+Otherwise it keeps the exact leaf traversal.
+
+The probe uses a fixed seed. Set ``reproducible=True`` to fix the seed of
+the approximate index as well. The cutoffs estimate runtime and cannot
+guarantee a speedup or exact clustering. To inspect the probe alone, run
+``python -m benchmarking.mst_probe features.npy`` from a checkout.
+
+Above 30 dimensions, ``"auto"`` and ``"boruvka"`` keep the existing
+PyNNDescent graph path for unweighted data and exact point queries
+for weighted data. Precomputed distances, other metrics and explicit
+``knn_k`` values retain the default dispatch. Cannot-link constraints
+require ``"kruskal"``.
+
+MST backends
+~~~~~~~~~~~~
+
+Both KD-tree Borůvka backends share the initial neighbor search. In up to five
 dimensions, queries for up to 65 neighbors including self usually start in
 each point's own KD-tree leaf. Points in that leaf share pairwise distances.
 When ties could change the neighbor order, the search starts at the root.
@@ -105,6 +143,110 @@ Late in the search, mixed leaves can supply distance bounds for both ends
 of an edge before workers search the remaining leaves.
 In higher dimensions points share a traversal and keep individual search radii.
 This option uses an exact search even above 30 dimensions. Leave ``knn_k`` unset.
+
+For low-dimensional data, ``algorithm="wspd"`` selects an experimental
+implementation of `MemoGFK (Wang et al., SIGMOD 2021)
+<https://www.cs.ucr.edu/~ygu/papers/SIGMOD21/hdbscan.pdf>`_.
+It reuses the exact neighbor search, refines the KD-tree to singleton
+leaves and finds the minimum mutual-reachability edge between each
+well-separated pair of subtrees. This variant of MemoGFK batches edges
+by weight, using core distances to choose the first range. Each task
+caches unresolved subtree pairs in a bounded queue. If the queue fills,
+that task starts from its original subtrees for the next range. Kruskal
+commits a range only after all tasks finish it, so changing the worker
+count preserves the result. The queues and candidate buffers use linear
+space in the number of points, but the work can be quadratic and grows
+quickly with dimension. Equal weights can lead to different trees and
+cluster assignments across backends.
+Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
+``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
+Euclidean distances directly.
+
+For high-dimensional vectors and other distance metrics, use
+``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN to select
+approximate Borůvka directly. This requires Python 3.11 or newer and
+``fast_hdbscan[nndescent]``. Supply dense, unweighted features with a
+finite, symmetric distance and ``1 <= min_samples < n_samples``.
+
+.. code:: python
+
+    clusterer = fast_hdbscan.HDBSCAN(
+        algorithm="boruvka_nndescent", metric="cosine",
+        min_samples=10, reproducible=True,
+    )
+    labels = clusterer.fit_predict(embeddings)
+
+This option builds one PyNNDescent graph, even for low-dimensional
+Euclidean data. Leave ``knn_k=None`` for automatic tuning. For data with
+at least 1,024 rows and fewer than 512 features the tuned path uses
+PyNNDescent's projection forest and batched distance
+kernels. It supports Euclidean distance up to ``min_samples=32`` and
+cosine distance up to ``min_samples=20``. Each descent round
+samples forward and reverse neighbors separately for new and old edges.
+For Euclidean distance, a wider candidate pool lets the builder store
+shorter rows while still finding close neighbors for core distances.
+For example, at ``min_samples=9`` in 10 dimensions it stores 24 neighbors
+and considers up to 40 candidates per list. Cosine keeps 28 neighbors
+and considers up to 36 candidates per list for the same input size.
+
+On Euclidean inputs with at least 100,000 rows, 20–64 features and
+``5 <= min_samples <= 16``, automatic tuning revisits up to 2% of rows
+before computing the tree. The score favors unusually large core distances
+compared with nearby points, a gap just inside the core radius and little
+distance left to the end of the row. The search follows short paths
+through the graph, including reverse edges. Only closer neighbors can
+enter the first ``min_samples`` positions. The search is skipped if fewer
+than 0.1% of rows qualify. These heuristics target data with lower intrinsic
+dimension, including curved manifolds.
+
+Setting ``knn_k`` explicitly selects the general PyNNDescent builder.
+Other metrics, custom metric arguments and inputs outside the tuned
+range also use this builder, with a default of
+``max(3 * min_samples, 15)``. All widths are at least ``min_samples``
+and at most the number of other points. The tree can include edges
+outside the stored neighbor lists.
+
+Each component starts with the lightest outgoing mutual-reachability
+edge it finds in its rows. Take the distance to the kth neighbor for
+each point in a component. With exact neighbors, the minimum of those
+distances is a lower bound on the weight of any unseen outgoing edge.
+A component can merge immediately if its best edge is at or below
+that bound.
+When too few components can merge, the search uses the order of points
+in PyNNDescent's random projection trees. Every nontrivial cut has a pair
+of consecutive points on opposite sides, even if the neighbor graph is
+disconnected. Starting from these pairs and additional probes, workers
+alternate between endpoints, searching the neighbor graph in both
+directions while keeping the endpoints on opposite sides of the cut.
+Once few components remain, the search can reuse the best fixed probe
+between each pair across merges. It still checks new run boundaries.
+
+For finite distances, this yields a connected tree with ``n_samples - 1``
+real edges. Both the approximate neighbor lists and the bounded search
+can miss the lightest edge. This can change the hierarchy even when the
+initial graph is connected. The search uses extra memory for reverse
+neighbor lists and projection tree orders. It supports neither sample
+weights nor cannot-link constraints.
+
+Run ``python -m benchmarking.bench_boruvka_nndescent --connect --exact``
+from the checkout to compare the MST stage with PyNNDescent's
+``graph_utils.connect_graph`` followed by Kruskal and with dense Prim.
+The benchmark times index construction separately and uses the same
+core distances for every method. To measure the complete tuned path,
+run ``python -m benchmarking.bench_nndescent_scale --n 1000000 --dim 10``.
+It checks connectivity and compares a random sample of neighborhoods
+against a full scan. To test a noisy 12-dimensional sheet folded into
+48 dimensions, use ``--dim 48 --kind manifold --intrinsic 12 --noise 0.01
+--seed 73``. Use ``--no-refine`` to time the same index without the extra
+search or ``--refine-fraction 0.10`` to compare a larger budget with the
+2% default. The low-level ``boruvka_nndescent.nndescent_mst`` function
+accepts the same limit as ``refine_fraction``, from 0 to 0.10.
+Add ``--reference leaf`` to compare the full tree
+and reweight the selected edges with exact core distances. Use a fresh
+process per case for peak memory. Timing excludes JIT warmup, data
+generation and verification. For data of high intrinsic dimension, check
+recall before relying on the hierarchy. A connected tree alone gives no
+accuracy guarantee.
 
 Before building the linkage tree, HDBSCAN and PLSCAN sort the edges
 from every MST backend by weight, then by the first and second endpoints
@@ -139,7 +281,7 @@ fast_hdbscan requires:
 
 if you need more than just Euclidean distance, or support for high dimensional data, you will also need:
 
- * pynndescent
+ * pynndescent >= 0.8
 
 fast_hdbscan can be installed via pip:
 
