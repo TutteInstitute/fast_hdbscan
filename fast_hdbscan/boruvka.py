@@ -1,3 +1,7 @@
+"""Exact single-tree Borůvka for Euclidean and mutual-reachability distances."""
+
+from collections import namedtuple
+
 import numba
 import numpy as np
 
@@ -5,526 +9,451 @@ from .disjoint_set import ds_rank_create, ds_find, ds_union_by_rank
 from .numba_kdtree import (
     NumbaKDTreeType,
     parallel_tree_query,
+    _SELF_QUERY_WIDTH,
+    _self_query_mode,
+    _PACKED_QUERY,
+    _PRUNED_QUERY,
+    _blocked_self_query,
     rdist,
-    point_to_node_lower_bound_rdist,
-    NumbaKDTree,
+    _descend,
+    _packed_self_query,
+    _STACK_SIZE,
 )
 from .variables import NUMBA_CACHE
 
 
-@numba.njit(locals={"parent": numba.types.int32}, cache=NUMBA_CACHE)
-def select_components(candidate_distances, candidate_neighbors, point_components):
-    component_edges = {
-        np.int64(0): (np.int32(0), np.int32(1), np.float32(0.0)) for i in range(0)
-    }
-
-    # Find the best edges from each component
-    for parent, (distance, neighbor, from_component) in enumerate(
-        zip(candidate_distances, candidate_neighbors, point_components)
-    ):
-        if from_component in component_edges:
-            if distance < component_edges[np.int64(from_component)][2]:
-                component_edges[np.int64(from_component)] = (parent, neighbor, distance)
-        else:
-            component_edges[np.int64(from_component)] = (parent, neighbor, distance)
-
-    return component_edges
+@numba.njit(cache=NUMBA_CACHE)
+def _join(disjoint_set, edges, count, i, j, distance):
+    left = ds_find(disjoint_set, i)
+    right = ds_find(disjoint_set, j)
+    if left != right:
+        ds_union_by_rank(disjoint_set, left, right)
+        edges[count, 0] = i
+        edges[count, 1] = j
+        edges[count, 2] = distance
+        count += 1
+    return count
 
 
-@numba.njit(locals={"i": numba.types.int64}, cache=NUMBA_CACHE)
-def merge_components(
-    disjoint_set, candidate_neighbors, candidate_neighbor_distances, point_components
+@numba.njit(cache=NUMBA_CACHE)
+def initialize_boruvka_from_knn(
+    knn_indices,
+    knn_distances,
+    core_distances,
+    disjoint_set,
+    euclidean=False,
+    edges=None,
 ):
-    component_edges = {
-        np.int64(0): (np.int64(0), np.int64(1), np.float32(0.0)) for i in range(0)
-    }
-
-    # Find the best edges from each component
-    for i in range(candidate_neighbors.shape[0]):
-        from_component = np.int64(point_components[i])
-        if from_component in component_edges and not np.isnan(
-            candidate_neighbor_distances[i]
-        ):
-            if candidate_neighbor_distances[i] < component_edges[from_component][2]:
-                component_edges[from_component] = (
-                    np.int64(i),
-                    np.int64(candidate_neighbors[i]),
-                    candidate_neighbor_distances[i],
-                )
-        else:
-            component_edges[from_component] = (
-                np.int64(i),
-                np.int64(candidate_neighbors[i]),
-                candidate_neighbor_distances[i],
-            )
-
-    result = np.empty((len(component_edges), 3), dtype=np.float64)
-    result_idx = 0
-
-    # Add the best edges to the edge set and merge the relevant components
-    for edge in component_edges.values():
-        from_component = ds_find(disjoint_set, np.int32(edge[0]))
-        to_component = ds_find(disjoint_set, np.int32(edge[1]))
-        if from_component != to_component:
-            result[result_idx] = (
-                np.float64(edge[0]),
-                np.float64(edge[1]),
-                np.float64(edge[2]),
-            )
-            result_idx += 1
-
-            ds_union_by_rank(disjoint_set, from_component, to_component)
-
-    return result[:result_idx]
+    """Append safe singleton edges, optionally into an existing MST buffer."""
+    if edges is None:
+        edges = np.empty((len(core_distances) - 1, 3), dtype=np.float64)
+    count = 0
+    for i in range(len(core_distances)):
+        for col in range(1, knn_indices.shape[1]):
+            j = knn_indices[i, col]
+            if j < 0 or (not euclidean and knn_distances[i, col] > core_distances[i]):
+                break
+            if euclidean or core_distances[j] <= core_distances[i]:
+                # A Euclidean nearest neighbor is optimal for k=1. Otherwise
+                # the edge attains the lower bound given by the source core.
+                weight = knn_distances[i, col] if euclidean else core_distances[i]
+                count = _join(disjoint_set, edges, count, i, j, weight)
+                break
+    return edges[:count]
 
 
-@numba.njit(
-    locals={
-        "i": numba.types.int32,
-        "j": numba.types.int32,
-        "idx": numba.types.int32,
-        "left": numba.types.int32,
-        "right": numba.types.int32,
-        "candidate_component": numba.types.int32,
-    },
-    parallel=True,
-    cache=NUMBA_CACHE,
-    fastmath=True,
-)
+@numba.njit(cache=NUMBA_CACHE)
 def update_component_vectors(tree, disjoint_set, node_components, point_components):
-    for i in numba.prange(point_components.shape[0]):
-        point_components[i] = ds_find(disjoint_set, np.int32(i))
+    for i in range(len(point_components)):
+        point_components[i] = ds_find(disjoint_set, i)
 
-    for i in range(tree.idx_start.shape[0] - 1, -1, -1):
-        # Access node information from the separate arrays
-        is_leaf = tree.is_leaf[i]
-        idx_start = tree.idx_start[i]
-        idx_end = tree.idx_end[i]
-
-        # Case 1:
-        #    If the node is a leaf we need to check that every point
-        #    in the node is of the same component
-        if is_leaf:
-            candidate_component = point_components[tree.idx_array[idx_start]]
-            for j in range(idx_start + 1, idx_end):
-                idx = tree.idx_array[j]
-                if point_components[idx] != candidate_component:
+    # Components only merge. A homogeneous subtree stays homogeneous.
+    for node in range(len(node_components) - 1, -1, -1):
+        prev = node_components[node]
+        if prev >= 0:
+            node_components[node] = point_components[prev]
+        elif tree.is_leaf[node]:
+            start = tree.idx_start[node]
+            component = point_components[tree.idx_array[start]]
+            for pos in range(start + 1, tree.idx_end[node]):
+                if point_components[tree.idx_array[pos]] != component:
                     break
             else:
-                node_components[i] = candidate_component
-
-        # Case 2:
-        #    If the node is not a leaf we only need to check
-        #    that both child nodes are in the same component
+                node_components[node] = component
         else:
-            left = 2 * i + 1
-            right = left + 1
-
-            if node_components[left] == node_components[right]:
-                node_components[i] = node_components[left]
+            left = 2 * node + 1
+            if node_components[left] == node_components[left + 1]:
+                node_components[node] = node_components[left]
 
 
-@numba.njit(
-    numba.void(
-        NumbaKDTreeType,
-        numba.int32,
-        numba.float32[::1],
-        numba.float32[::1],
-        numba.int32[::1],
-        numba.float32,
-        numba.types.Array(numba.float32, 1, "A"),
-        numba.int64,
-        numba.int64[::1],
-        numba.int64[::1],
-        numba.float32,
-        numba.float32[::1],
-    ),
-    locals={
-        "i": numba.types.int32,
-        "idx": numba.types.int32,
-        "left": numba.types.int32,
-        "right": numba.types.int32,
-        "d": numba.types.float32,
-        "dist_lower_bound_left": numba.types.float32,
-        "dist_lower_bound_right": numba.types.float32,
-    },
-    cache=NUMBA_CACHE,
-    fastmath=True,
+@numba.njit(cache=NUMBA_CACHE)
+def _refresh_bounds(components, targets, lower, upper, neighbors, distances, core):
+    upper[:] = np.inf
+    for i in range(len(components)):
+        j = targets[i]
+        a = components[i]
+        if j >= 0 and components[j] == a:
+            # The closest edge became internal. Its weight is still a lower
+            # bound, since the set of points outside a component only shrinks.
+            targets[i] = -1
+            j = -1
+        if j < 0 and lower[i] < upper[a] and lower[i] <= distances[i, -1]:
+            # An unseen point is at least as far as the last stored neighbor.
+            # For mutual reachability the first external ID need not be best:
+            # a more distant point may have a much smaller core radius.
+            radius = distances[i, -1]
+            best = np.float32(np.inf)
+            for col in range(1, neighbors.shape[1]):
+                idx = neighbors[i, col]
+                d = distances[i, col]
+                if idx < 0 or d >= best:
+                    break
+                if components[idx] != a:
+                    weight = max(d, core[i], core[idx])
+                    if weight < best:
+                        best = weight
+                        j = idx
+                        if best == core[i]:
+                            break
+            if j >= 0 and best <= radius:
+                lower[i] = best
+                targets[i] = j
+            else:
+                # No cached candidate is certified. The radius remains a
+                # lower bound, even if all stored neighbors are internal.
+                lower[i] = radius
+                j = -1
+        if j >= 0:
+            b = components[j]
+            # Still the exact nearest external neighbor, and a valid upper
+            # bound on the cheapest outgoing edge of BOTH components.
+            upper[a] = min(upper[a], lower[i])
+            upper[b] = min(upper[b], lower[i])
+
+
+# Freeze the partition once. Each group stays within a single component as
+# Boruvka proceeds, even after a component grows to span several distant clouds.
+_Projections = namedtuple(
+    "_Projections",
+    ["groups", "roots", "centers", "lengths", "maxima", "endpoints", "fringe"],
 )
-def component_aware_query_recursion(
-    tree,
-    node,
-    point,
-    heap_p,
-    heap_i,
-    current_core_distance,
-    core_distances,
-    current_component,
-    node_components,
-    point_components,
-    dist_lower_bound,
-    component_nearest_neighbor_dist,
-):
-    # Access node information from the separate arrays
-    is_leaf = tree.is_leaf[node]
-    idx_start = tree.idx_start[node]
-    idx_end = tree.idx_end[node]
-
-    # ------------------------------------------------------------
-    # Case 1a: query point is outside node radius:
-    #         trim it from the query
-    if dist_lower_bound > heap_p[0]:
-        return
-
-    # ------------------------------------------------------------
-    # Case 1b: we can't improve on the best distance for this component
-    #         trim it from the query
-    elif (
-        dist_lower_bound > component_nearest_neighbor_dist[0]
-        or current_core_distance > component_nearest_neighbor_dist[0]
-    ):
-        return
-
-    # ------------------------------------------------------------
-    # Case 1c: node contains only points in same component as query
-    #         trim it from the query
-    elif node_components[node] == current_component:
-        return
-
-    # ------------------------------------------------------------
-    # Case 2: this is a leaf node.  Update set of nearby points
-    elif is_leaf:
-        for i in range(idx_start, idx_end):
-            idx = tree.idx_array[i]
-            if (
-                point_components[idx] != current_component
-                and core_distances[idx] < component_nearest_neighbor_dist[0]
-            ):
-                d = max(
-                    rdist(point, tree.data[idx]),
-                    current_core_distance,
-                    core_distances[idx],
-                )
-                if d < heap_p[0]:
-                    heap_p[0] = d
-                    heap_i[0] = idx
-                    if d < component_nearest_neighbor_dist[0]:
-                        component_nearest_neighbor_dist[0] = d
-
-    # ------------------------------------------------------------
-    # Case 3: Node is not a leaf.  Recursively query subnodes
-    #         starting with the closest
-    else:
-        left = numba.int32(2 * node + 1)
-        right = numba.int32(left + 1)
-        dist_lower_bound_left = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, left], tree.node_bounds[1, left], point
-        )
-        dist_lower_bound_right = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, right], tree.node_bounds[1, right], point
-        )
-
-        # recursively query subnodes
-        if dist_lower_bound_left <= dist_lower_bound_right:
-            component_aware_query_recursion(
-                tree,
-                left,
-                point,
-                heap_p,
-                heap_i,
-                current_core_distance,
-                core_distances,
-                current_component,
-                node_components,
-                point_components,
-                dist_lower_bound_left,
-                component_nearest_neighbor_dist,
-            )
-            component_aware_query_recursion(
-                tree,
-                right,
-                point,
-                heap_p,
-                heap_i,
-                current_core_distance,
-                core_distances,
-                current_component,
-                node_components,
-                point_components,
-                dist_lower_bound_right,
-                component_nearest_neighbor_dist,
-            )
-        else:
-            component_aware_query_recursion(
-                tree,
-                right,
-                point,
-                heap_p,
-                heap_i,
-                current_core_distance,
-                core_distances,
-                current_component,
-                node_components,
-                point_components,
-                dist_lower_bound_right,
-                component_nearest_neighbor_dist,
-            )
-            component_aware_query_recursion(
-                tree,
-                left,
-                point,
-                heap_p,
-                heap_i,
-                current_core_distance,
-                core_distances,
-                current_component,
-                node_components,
-                point_components,
-                dist_lower_bound_left,
-                component_nearest_neighbor_dist,
-            )
-
-    return
 
 
-@numba.njit(
-    locals={
-        "i": numba.types.int32,
-        "distance_lower_bound": numba.types.float32,
-        "current_component": numba.types.int32,
-    },
-    parallel=True,
-    cache=NUMBA_CACHE,
-    fastmath=True,
-)
-def boruvka_tree_query(tree, node_components, point_components, core_distances):
-    candidate_distances = np.full(tree.data.shape[0], np.inf, dtype=np.float32)
-    candidate_indices = np.full(tree.data.shape[0], -1, dtype=np.int32)
-    component_nearest_neighbor_dist = np.full(
-        tree.data.shape[0], np.inf, dtype=np.float32
-    )
-
-    data = tree.data.astype(np.float32)
-
-    for i in numba.prange(tree.data.shape[0]):
-        distance_lower_bound = point_to_node_lower_bound_rdist(
-            tree.node_bounds[0, 0], tree.node_bounds[1, 0], tree.data[i]
-        )
-        heap_p, heap_i = candidate_distances[i : i + 1], candidate_indices[i : i + 1]
-        component_aware_query_recursion(
-            tree,
-            numba.int32(0),
-            data[i],
-            heap_p,
-            heap_i,
-            core_distances[i],
-            core_distances,
-            point_components[i],
-            node_components,
-            point_components,
-            distance_lower_bound,
-            component_nearest_neighbor_dist[
-                point_components[i] : point_components[i] + 1
-            ],
-        )
-
-    return candidate_distances, candidate_indices
+@numba.njit(cache=NUMBA_CACHE)
+def _use_projections(dim, count, components, lower, upper):
+    # Setup costs O(n * count * dim). Avoid it when cached edges already
+    # give most points a tight cap, as is common on a single diffuse cloud.
+    n = len(components)
+    if n < 512 or dim < 5 or dim > 30 or count > min(384, n // 8):
+        return False
+    loose = 0
+    for i in range(n):
+        if upper[components[i]] > 2.0 * lower[i]:
+            loose += 1
+            if loose * 32 >= n:
+                return True
+    return False
 
 
-@numba.njit(inline="always", cache=NUMBA_CACHE)
-def calculate_block_size(n_components, n_points, num_threads):
-    """Calculate adaptive block size based on component sizes."""
-    if n_components == 0:
-        points_per_component = n_points
-    else:
-        points_per_component = n_points / n_components
-
-    if points_per_component < 10:
-        block_size = num_threads * 512  # Weak pruning, large blocks
-    elif points_per_component < 100:
-        block_size = num_threads * 128  # Moderate pruning
-    elif points_per_component < 1000:
-        block_size = num_threads * 32  # Good pruning
-    else:
-        block_size = num_threads * 8  # Excellent pruning, small blocks
-
-    # Ensure reasonable bounds
-    block_size = max(num_threads, min(block_size, n_points // 4 + 1))
-    return int(block_size)
+@numba.njit(cache=NUMBA_CACHE)
+def _project(point, source, destination):
+    # Leave the axis unnormalized. Scale the radius by its length instead.
+    result = 0.0
+    for axis in range(len(point)):
+        result += point[axis] * (destination[axis] - source[axis])
+    return result
 
 
-@numba.njit(
-    [
-        "void(float32[:], float32[:], int32[:], int32, int32)",
-        "void(float64[:], float64[:], int64[:], int64, int64)",
-    ],
-    locals={
-        "i": numba.types.int32,
-        "component": numba.types.int32,
-        "block_bound": numba.types.float32,
-    },
-    cache=NUMBA_CACHE,
-    fastmath=True,
-    inline="always",
-)
-def update_component_bounds_from_block(
-    component_nearest_neighbor_dist,
-    block_component_bounds,
-    point_components,
-    block_start,
-    block_end,
-):
-    """Update global component bounds from block results."""
-    for i in range(block_start, block_end):
-        component = point_components[i]
-        block_bound = block_component_bounds[i - block_start]
-        if block_bound < component_nearest_neighbor_dist[component]:
-            component_nearest_neighbor_dist[component] = block_bound
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _extreme_points(data, groups, centers):
+    # Each worker owns one destination at a time. This balances the work
+    # even if nearly all the points belong to a single source group.
+    count = len(centers)
+    maxima = np.full((count, count), -np.inf)
+    endpoints = np.full((count, count), -1, np.int32)
+    for v in numba.prange(count):
+        for i in range(len(data)):
+            u = groups[i]
+            if u >= 0 and u != v:
+                p = _project(data[i], centers[u], centers[v])
+                if p > maxima[v, u]:
+                    maxima[v, u] = p
+                    endpoints[v, u] = i
+    return maxima.T, endpoints.T
 
 
-@numba.njit(
-    numba.types.Tuple((numba.float32[::1], numba.int32[::1]))(
-        NumbaKDTreeType,
-        numba.int64[::1],
-        numba.int64[::1],
-        numba.types.Array(numba.float32, 1, "A"),
-        numba.int64,
-    ),
-    locals={
-        "block_start": numba.types.int32,
-        "block_end": numba.types.int32,
-        "block_size_actual": numba.types.int32,
-        "i": numba.types.int32,
-        "distance_lower_bound": numba.types.float32,
-        "current_component": numba.types.int32,
-    },
-    parallel=True,
-    cache=NUMBA_CACHE,
-    fastmath=True,
-)
-def boruvka_tree_query_reproducible(
-    tree, node_components, point_components, core_distances, block_size
-):
-    """Reproducible version using block-based processing to avoid race conditions."""
-    candidate_distances = np.full(tree.data.shape[0], np.inf, dtype=np.float32)
-    candidate_indices = np.full(tree.data.shape[0], -1, dtype=np.int32)
-    component_nearest_neighbor_dist = np.full(
-        tree.data.shape[0], np.inf, dtype=np.float32
-    )
-
-    data = tree.data.astype(np.float32)
-
-    # Reusable buffer for block component bounds (allocate once, reuse)
-    max_block_component_bounds = np.full(block_size, np.inf, dtype=np.float32)
-
-    # Process points in blocks
-    for block_start in range(0, tree.data.shape[0], block_size):
-        block_end = min(block_start + block_size, tree.data.shape[0])
-        block_size_actual = block_end - block_start
-
-        # Reset only the portion we'll use (more cache-friendly)
-        max_block_component_bounds[:block_size_actual] = np.inf
-
-        # Parallel processing within the block
-        for i in numba.prange(block_start, block_end):
-            distance_lower_bound = point_to_node_lower_bound_rdist(
-                tree.node_bounds[0, 0], tree.node_bounds[1, 0], tree.data[i]
-            )
-            heap_p, heap_i = (
-                candidate_distances[i : i + 1],
-                candidate_indices[i : i + 1],
-            )
-
-            # Use current global bounds for this component
-            current_component = point_components[i]
-            local_component_bound = component_nearest_neighbor_dist[
-                current_component : current_component + 1
-            ]
-
-            component_aware_query_recursion(
-                tree,
-                numba.int32(0),
-                data[i],
-                heap_p,
-                heap_i,
-                core_distances[i],
-                core_distances,
-                point_components[i],
-                node_components,
-                point_components,
-                distance_lower_bound,
-                local_component_bound,
-            )
-
-            # Store the potentially updated bound for this point
-            max_block_component_bounds[i - block_start] = local_component_bound[0]
-
-        # Sequential update of global component bounds after the block
-        update_component_bounds_from_block(
-            component_nearest_neighbor_dist,
-            max_block_component_bounds,
-            point_components,
-            block_start,
-            block_end,
-        )
-
-    return candidate_distances, candidate_indices
+@numba.njit(cache=NUMBA_CACHE, fastmath=True)
+def _mean_squared_radius(data):
+    # Shift the origin before accumulating moments to handle large offsets.
+    n, dim = data.shape
+    total = np.zeros(dim, np.float64)
+    squared = 0.0
+    for i in range(n):
+        for axis in range(dim):
+            x = np.float64(data[i, axis]) - data[0, axis]
+            total[axis] += x
+            squared += x * x
+    return (squared - np.dot(total, total) / n) / n
 
 
-@numba.njit(
-    locals={
-        "i": numba.types.int32,
-        "j": numba.types.int32,
-        "k": numba.types.int32,
-        "result_idx": numba.types.int32,
-        "from_component": numba.types.int32,
-        "to_component": numba.types.int32,
-    },
-    parallel=True,
-    cache=NUMBA_CACHE,
-)
-def initialize_boruvka_from_knn(
-    knn_indices, knn_distances, core_distances, disjoint_set
-):
-    # component_edges = {0:(np.int32(0), np.int32(1), np.float32(0.0)) for i in range(0)}
-    component_edges = np.full((knn_indices.shape[0], 3), -1, dtype=np.float64)
+@numba.njit(cache=NUMBA_CACHE)
+def _projection_fringe(data, core):
+    """Split off a small tail of large core distances for exact checks."""
+    # A point in a lower-density cluster can have a large core relative
+    # to the median yet still be close to its neighbors on the data scale.
+    # These thresholds only select the search strategy, in squared units.
+    largest = core.max()
+    if largest <= 4.0 * core.min():
+        return np.empty(0, np.intp)
+    # Use a larger fraction of the RMS radius in higher dimensions, where
+    # distances are more concentrated. Avoid the median on compact inputs.
+    floor = min(0.25, 0.01 * data.shape[1]) * _mean_squared_radius(data)
+    if largest <= floor:
+        return np.empty(0, np.intp)
+    fringe = np.flatnonzero(core > max(floor, 4.0 * np.median(core)))
+    if len(fringe) > len(core) // 5:
+        return np.empty(0, np.intp)
+    return fringe
 
-    for i in numba.prange(knn_indices.shape[0]):
-        for j in range(1, knn_indices.shape[1]):
-            k = np.int32(knn_indices[i, j])
-            # only a neighbour inside the core distance gives a minimum-weight edge
-            if knn_distances[i, j] > core_distances[i]:
-                break
-            if core_distances[i] >= core_distances[k]:
-                # Use max of core distance and actual distance as edge weight
-                edge_weight = max(core_distances[i], knn_distances[i, j])
-                component_edges[i] = (
-                    np.float64(i),
-                    np.float64(k),
-                    np.float64(edge_weight),
-                )
-                break
 
-    result = np.empty((len(component_edges), 3), dtype=np.float64)
-    result_idx = 0
+@numba.njit(cache=NUMBA_CACHE)
+def _component_projections(data, components, count, core):
+    """Find facing extreme points, keeping high-core points separate."""
+    n, dim = data.shape
+    roots = np.empty(count, np.int32)
+    groups = np.empty(n, np.int32)
+    group = 0
+    for i in range(n):
+        if components[i] == i:
+            roots[group] = i
+            groups[i] = group
+            group += 1
 
-    # Add the best edges to the edge set and merge the relevant components
-    for edge in component_edges:
-        if edge[0] < 0:
+    for i in range(n):
+        groups[i] = groups[components[i]]
+    fringe = _projection_fringe(data, core)
+    groups[fringe] = -1
+
+    centers = np.zeros((count, dim), np.float64)
+    sizes = np.zeros(count, np.int32)
+    for i in range(n):
+        u = groups[i]
+        if u < 0:
             continue
-        from_component = ds_find(disjoint_set, np.int32(edge[0]))
-        to_component = ds_find(disjoint_set, np.int32(edge[1]))
-        if from_component != to_component:
-            result[result_idx] = (
-                np.float64(edge[0]),
-                np.float64(edge[1]),
-                np.float64(edge[2]),
+        sizes[u] += 1
+        for axis in range(dim):
+            centers[u, axis] += data[i, axis]
+    # Coincident centers have zero projected gap, so never prune that pair.
+    lengths = np.ones((count, count), np.float64)
+    for u in range(count):
+        if sizes[u]:
+            centers[u] /= sizes[u]
+        for v in range(u):
+            squared = 0.0
+            for axis in range(dim):
+                delta = centers[v, axis] - centers[u, axis]
+                squared += delta * delta
+            if squared > 0:
+                lengths[u, v] = lengths[v, u] = np.sqrt(squared)
+    maxima, endpoints = _extreme_points(data, groups, centers)
+    return _Projections(groups, roots, centers, lengths, maxima, endpoints, fringe)
+
+
+@numba.njit(cache=NUMBA_CACHE, parallel=True)
+def _fringe_bounds(data, components, core, lower, upper, fringe):
+    """Bound each point's cheapest external edge to the projection fringe."""
+    # For any crossing edge (i, j), lower[j] is at least core[j] and
+    # cannot exceed the edge weight. Once it reaches the cap we can stop.
+    order = fringe[np.argsort(lower[fringe])]
+    bounds = np.empty(len(data), np.float32)
+    targets = np.full(len(data), -1, np.int32)
+    for i in numba.prange(len(data)):
+        a = components[i]
+        cap = upper[a]
+        if lower[i] < cap:
+            for j in order:
+                if lower[j] >= cap:
+                    break
+                if components[j] == a:
+                    continue
+                weight = max(rdist(data[i], data[j]), core[i], core[j])
+                if weight < cap:
+                    cap = weight
+                    targets[i] = j
+        bounds[i] = cap
+
+    # Tighten both component caps only after all parallel reads finish.
+    # A fringe hit need not be the nearest outsider. The tree must still
+    # be able to recover this edge, including exact ties.
+    for i in range(len(data)):
+        j = targets[i]
+        if j >= 0:
+            cap = np.nextafter(bounds[i], np.float32(np.inf))
+            a, b = components[i], components[j]
+            upper[a] = min(upper[a], cap)
+            upper[b] = min(upper[b], cap)
+    return bounds
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _prune_by_projection(tree, components, core, lower, upper, projections):
+    """Screen point queries before entering the single-tree search."""
+    groups, roots, centers, lengths, maxima, endpoints, fringe = projections
+    count = len(roots)
+    data = tree.data
+    # The two extreme points give a real outgoing edge. Allow equality in
+    # the strict tree search: this edge is only a cap, never a cached answer.
+    for u in range(count):
+        a = components[roots[u]]
+        for v in range(u):
+            b = components[roots[v]]
+            if a != b:
+                i, j = endpoints[u, v], endpoints[v, u]
+                if i < 0 or j < 0:
+                    # A group may consist entirely of high-core points.
+                    continue
+                w = max(rdist(data[i], data[j]), core[i], core[j])
+                cap = np.nextafter(w, np.float32(np.inf))
+                upper[a] = min(upper[a], cap)
+                upper[b] = min(upper[b], cap)
+
+    fringe_bounds = np.empty(0, np.float32)
+    if len(fringe):
+        fringe_bounds = _fringe_bounds(data, components, core, lower, upper, fringe)
+
+    # A projected gap is a lower bound on Euclidean distance and hence on
+    # mutual reachability. Expand the radius for float32 rdist rounding and
+    # underflow, and for cancellation between two float64 dot products.
+    dim = data.shape[1]
+    scale = np.max(np.abs(tree.node_bounds[:, 0, :]))
+    margin = 8 * (dim + 2) * np.finfo(np.float32).eps
+    slack = 32 * (dim + 2) * dim * np.finfo(np.float64).eps * scale
+    slack += np.sqrt(8 * (dim + 2) * np.finfo(np.float32).tiny)
+    radii = np.empty(count, np.float64)
+    candidates = np.empty((count, count), np.int32)
+    sizes = np.zeros(count, np.int32)
+    for u in range(count):
+        a = components[roots[u]]
+        radii[u] = np.sqrt(np.float64(upper[a])) * (1 + margin) + slack
+        for v in range(count):
+            # Opposite directions make -maxima[v,u] the minimum of v
+            # projected on the axis pointing from u to v.
+            if (
+                components[roots[v]] != a
+                and -maxima[v, u] - maxima[u, v] <= radii[u] * lengths[u, v]
+            ):
+                candidates[u, sizes[u]] = v
+                sizes[u] += 1
+
+    for i in range(len(data)):
+        cap = upper[components[i]]
+        if lower[i] >= cap:
+            continue
+        u = groups[i]
+        # A fringe source is outside the projected interval. A possible
+        # fringe target also requires the ordinary exact search.
+        if u < 0 or (len(fringe) and fringe_bounds[i] < cap):
+            continue
+        for pos in range(sizes[u]):
+            v = candidates[u, pos]
+            gap = -maxima[v, u] - _project(data[i], centers[u], centers[v])
+            if gap <= radii[u] * lengths[u, v]:
+                break
+        else:
+            # All outside groups are too far. This proof survives merges.
+            lower[i] = cap
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _nearest_external(tree, i, components, node_components, core, limit, stack, bounds):
+    point = tree.data[i]
+    component = components[i]
+    best = np.int32(-1)
+    size = 0
+    node = 0
+    while True:
+        if node_components[node] != component:
+            if tree.is_leaf[node]:
+                for pos in range(tree.idx_start[node], tree.idx_end[node]):
+                    j = tree.idx_array[pos]
+                    if components[j] == component or core[j] >= limit:
+                        continue
+                    d = max(rdist(point, tree.data[j]), core[i], core[j])
+                    if d < limit:
+                        limit = d
+                        best = np.int32(j)
+                        if limit == core[i]:
+                            return best, limit
+            else:
+                node, size = _descend(tree, node, point, limit, stack, bounds, size)
+                if node >= 0:
+                    continue
+        while size:
+            size -= 1
+            if bounds[size] < limit:
+                node = stack[size]
+                break
+        else:
+            break
+    return best, limit
+
+
+@numba.njit(parallel=True, cache=NUMBA_CACHE)
+def _search(tree, components, node_components, core, targets, lower, upper):
+    # Each block owns its point results and a small cache of tighter bounds.
+    # A colliding component evicts an entry, never borrowing another's bound.
+    block = 2048
+    for batch in numba.prange((len(core) + block - 1) // block):
+        stack = np.empty(_STACK_SIZE, np.int32)
+        bounds = np.empty(_STACK_SIZE, np.float32)
+        recent = np.full(256, -1, np.int32)
+        start = batch * block
+        for pos in range(start, min(start + block, len(core))):
+            i = tree.idx_array[pos]
+            c = components[i]
+            cap = upper[c]
+            if lower[i] >= cap:
+                continue
+            slot = c % len(recent)
+            prev = recent[slot]
+            if prev >= 0 and components[prev] == c:
+                cap = min(cap, lower[prev])
+                if lower[i] >= cap:
+                    continue
+            j, d = _nearest_external(
+                tree, i, components, node_components, core, cap, stack, bounds
             )
-            result_idx += 1
+            # A bounded search without a hit proves every external edge
+            # weighs at least cap. Keep that information for later rounds.
+            lower[i] = d
+            targets[i] = j
+            if j >= 0:
+                recent[slot] = i
 
-            ds_union_by_rank(disjoint_set, from_component, to_component)
 
-    return result[:result_idx]
+@numba.njit(cache=NUMBA_CACHE)
+def _merge(disjoint_set, components, targets, lower, best, edges, count):
+    best[:] = -1
+    for i in range(len(components)):
+        j = targets[i]
+        if j < 0:
+            continue
+        for c in (components[i], components[j]):
+            if best[c] < 0 or lower[i] < lower[best[c]]:
+                best[c] = i
+    # Visit components by first input row, and orient each edge out of
+    # the component that selected it. Linkage uses endpoint order to break
+    # weight ties, even when the other endpoint supplied the cached edge.
+    for c in components:
+        i = best[c]
+        if i >= 0:
+            j = targets[i]
+            if components[i] == c:
+                count = _join(disjoint_set, edges, count, i, j, lower[i])
+            else:
+                count = _join(disjoint_set, edges, count, j, i, lower[i])
+            best[c] = -1
+    return count
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -540,6 +469,35 @@ def sample_weight_core_distance(distances, neighbors, sample_weights, min_sample
         core_distances[i] = distances[i, j - 1]
 
     return core_distances
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_width(k, dim):
+    """Include self and a few extra neighbors for later Boruvka rounds."""
+    # A wider search pays off at small k in low dimensions. Above these
+    # ranges the added kNN work outweighed the saved component queries.
+    # In 5D, retaining more than five points is costly even for small k.
+    if dim == 5:
+        return max(5, k) + 1
+    extra = 0
+    if dim < 5:
+        if k <= 2:
+            extra = 6 if dim <= 2 else 4
+        elif k <= 5:
+            extra = 4 if dim <= 2 else 2
+        elif k <= 10 and dim <= 2:
+            extra = 2
+    return k + 1 + extra
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _query_neighbors(tree, k):
+    if k > _SELF_QUERY_WIDTH:
+        return parallel_tree_query(tree, tree.data, k=k, output_rdist=True)
+    mode = _self_query_mode(tree, k)
+    if mode != _PACKED_QUERY:
+        return _blocked_self_query(tree, k, mode == _PRUNED_QUERY)
+    return _packed_self_query(tree, k)
 
 
 @numba.njit(
@@ -559,95 +517,86 @@ def parallel_boruvka(
     sample_weights=np.zeros(1, dtype=np.float32),
     reproducible=False,
 ):
-    components_disjoint_set = ds_rank_create(tree.data.shape[0])
-    point_components = np.arange(tree.data.shape[0])
-    node_components = np.full(tree.idx_start.shape[0], -1)
-    n_components = point_components.shape[0]
+    """Build the MST in squared units, with a single conversion at the end.
 
-    if sample_weights.shape[0] > 1:
-        # enough neighbours to reach min_samples + 1 of weight (the point's own weight
-        # counts, matching the k = min_samples + 1 query below); squared distances
-        # like the unweighted branch, everything is sqrt'ed once at the end
+    Fixed query blocks and serial component reductions give both modes the
+    same deterministic result. Keep n_threads and reproducible for callers
+    of the existing compiled interface. Numba controls the worker count.
+    """
+    n = tree.data.shape[0]
+    weighted = sample_weights.shape[0] > 1
+    euclidean = not weighted and min_samples <= 1
+    if weighted:
         min_weight = sample_weights[sample_weights > 0.0].min()
-        k = min(tree.data.shape[0], int(np.ceil((min_samples + 1) / min_weight)) + 1)
-        distances, neighbors = parallel_tree_query(
-            tree, tree.data, k=k, output_rdist=True
-        )
-        core_distances = sample_weight_core_distance(
+        k = min(n, int(np.ceil((min_samples + 1) / min_weight)) + 1)
+    else:
+        k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
+
+    distances, neighbors = _query_neighbors(tree, k)
+    # A self-query need not return its own ID first (or at all) among
+    # zero-distance ties. Reserve column zero for it before slicing it away.
+    for i in range(n):
+        if neighbors[i, 0] != i:
+            for col in range(1, k):
+                if distances[i, col] != 0:
+                    break
+                if neighbors[i, col] == i:
+                    neighbors[i, col] = neighbors[i, 0]
+                    break
+            neighbors[i, 0] = i
+
+    edges = np.empty((n - 1, 3), dtype=np.float64)
+    if weighted:
+        core = sample_weight_core_distance(
             distances, neighbors, sample_weights, min_samples
         )
-        initial_edges = initialize_boruvka_from_knn(
-            neighbors, distances, core_distances, components_disjoint_set
-        )
-        update_component_vectors(
-            tree, components_disjoint_set, node_components, point_components
-        )
+    elif min_samples >= n:
+        # No kth other neighbor exists. All MR distances are infinite,
+        # so every spanning tree is optimal.
+        for i in range(n - 1):
+            edges[i, 0] = 0
+            edges[i, 1] = i + 1
+            edges[i, 2] = np.inf
+        return edges, neighbors[:, 1:], np.full(n, np.inf, dtype=np.float32)
+    elif euclidean:
+        core = np.zeros(n, dtype=np.float32)
     else:
-        if min_samples > 1:
-            distances, neighbors = parallel_tree_query(
-                tree, tree.data, k=min_samples + 1, output_rdist=True
-            )
-            core_distances = distances.T[-1]
-            initial_edges = initialize_boruvka_from_knn(
-                neighbors, distances, core_distances, components_disjoint_set
-            )
-            update_component_vectors(
-                tree, components_disjoint_set, node_components, point_components
-            )
-        else:
-            core_distances = np.zeros(tree.data.shape[0], dtype=np.float32)
-            distances, neighbors = parallel_tree_query(
-                tree, tree.data, k=2, output_rdist=True
-            )
-            initial_edges = initialize_boruvka_from_knn(
-                neighbors, distances, core_distances, components_disjoint_set
-            )
-            update_component_vectors(
-                tree, components_disjoint_set, node_components, point_components
-            )
+        # Extra neighbors accelerate the MST without changing the core rank.
+        core = distances[:, min_samples].copy()
 
-    # Count initial components after initialization
-    n_components = len(np.unique(point_components))
+    disjoint_set = ds_rank_create(n)
+    initial_edges = initialize_boruvka_from_knn(
+        neighbors, distances, core, disjoint_set, euclidean, edges
+    )
+    count = len(initial_edges)
+    components = np.empty(n, dtype=np.int32)
+    node_components = np.full(tree.idx_start.size, -1, dtype=np.int32)
+    best = np.empty(n, dtype=np.int32)
+    # At k=1 the returned cores are zero, but the nearest other point
+    # already supplies a tighter lower bound on any future outgoing edge.
+    lower = distances[:, 1].copy() if euclidean else core.copy()
+    targets = np.full(n, -1, dtype=np.int32)
+    upper = np.empty(n, dtype=np.float32)
+    projections = None
+    while count < n - 1:
+        update_component_vectors(tree, disjoint_set, node_components, components)
+        _refresh_bounds(components, targets, lower, upper, neighbors, distances, core)
+        if projections is None and _use_projections(
+            tree.data.shape[1], n - count, components, lower, upper
+        ):
+            projections = _component_projections(tree.data, components, n - count, core)
+        if projections is not None:
+            _prune_by_projection(tree, components, core, lower, upper, projections)
+        _search(tree, components, node_components, core, targets, lower, upper)
+        before = count
+        count = _merge(disjoint_set, components, targets, lower, best, edges, count)
+        if before == count:
+            raise ValueError("Boruvka found no finite outgoing edge")
 
-    # Use list to accumulate edges, then convert at end (more efficient than vstack)
-    # all_edges = [initial_edges]
-    all_edges = initial_edges
-
-    while n_components > 1:
-        if reproducible:
-            # Calculate adaptive block size based on current component sizes
-            block_size = calculate_block_size(
-                n_components, tree.data.shape[0], n_threads
-            )
-            candidate_distances, candidate_indices = boruvka_tree_query_reproducible(
-                tree, node_components, point_components, core_distances, block_size
-            )
-        else:
-            candidate_distances, candidate_indices = boruvka_tree_query(
-                tree, node_components, point_components, core_distances
-            )
-
-        new_edges = merge_components(
-            components_disjoint_set,
-            candidate_indices,
-            candidate_distances,
-            point_components,
-        )
-
-        # Update component count more efficiently - subtract merged components
-        n_components -= len(new_edges)
-
-        update_component_vectors(
-            tree, components_disjoint_set, node_components, point_components
-        )
-
-        if len(new_edges) > 0:
-            # all_edges.append(new_edges)
-            all_edges = np.vstack((all_edges, new_edges))
-
-    # Combine all edges at once (more efficient than repeated vstack)
-    # edges = np.vstack(all_edges)
-    # edges[:, 2] = np.sqrt(edges.T[2])
-    # return edges
-    all_edges[:, 2] = np.sqrt(all_edges.T[2])
-    return all_edges, neighbors[:, 1:], np.sqrt(core_distances)
+    edges[:, 2] = np.sqrt(edges[:, 2])
+    output_k = k - 1 if weighted else max(min_samples, 1)
+    result = neighbors[:, 1 : output_k + 1]
+    if k > output_k + 1:
+        # Do not retain the wider working buffer in the fitted estimator.
+        result = result.copy()
+    return edges, result, np.sqrt(core)

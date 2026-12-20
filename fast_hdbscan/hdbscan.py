@@ -588,7 +588,10 @@ def compute_minimum_spanning_tree(
         )
 
     # metric == "euclidean"
-    numba_tree = build_kdtree(data)
+    leaf_size = 40
+    if algorithm == "boruvka" and data.shape[1] <= 5:
+        leaf_size = 10 if data.shape[1] <= 3 else 20
+    numba_tree = build_kdtree(data, leaf_size=leaf_size)
 
     if algorithm == "kruskal":
         from .kruskal import kruskal_mst_from_feature_matrix
@@ -757,9 +760,8 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
     ss_algorithm : str
         Semi-supervised algorithm: ``'bc'`` or ``'bc_simple'``.
     reproducible : bool
-        If True, use deterministic algorithms (Borůvka only; Kruskal
-        is always deterministic). When the approximate KNN graph
-        (pynndescent) is used, it is built with a fixed seed.
+        If True, use a fixed seed when building an approximate KNN graph
+        with pynndescent. Exact Euclidean MSTs are deterministic in both modes.
     metric : str
         ``'euclidean'``, ``'precomputed'``, or any pynndescent metric.
     algorithm : str
@@ -1235,9 +1237,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         layers to coexist.
 
     reproducible : bool, default=False
-        If ``True``, use a slower but deterministic algorithm for the
-        minimum spanning tree computation so that results are reproducible
-        across runs.
+        If ``True``, use a fixed seed when building an approximate KNN graph
+        with pynndescent. Exact Euclidean MSTs are deterministic in both modes.
 
     metric : str, default='euclidean'
         The distance metric to use.  ``'euclidean'`` uses a fast KD-tree
