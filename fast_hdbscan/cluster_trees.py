@@ -863,11 +863,14 @@ def get_cluster_label_vector(tree, clusters, cluster_selection_epsilon, n_sample
     for label, cluster in enumerate(_ordered_clusters(clusters)):
         labels[cluster - root] = label
 
-    # The root component has its own noise cutoff when selecting one cluster.
-    # Leave it marked -1 while propagating labels, even if it was selected.
+    # The root component has its own noise cutoff when it is the only selected
+    # cluster. Leave it marked -1 while propagating labels, even if selected.
+    # A single other cluster (max_cluster_size or cluster_selection_epsilon_max
+    # can rule out the rest) leaves the root's points as noise, as in hdbscan.
     labels[0] = -1
     cutoff = 0.0
-    if len(clusters) == 1:
+    root_selected = len(clusters) == 1 and clusters[0] == root
+    if root_selected:
         if cluster_selection_epsilon > 0.0:
             cutoff = 1.0 / cluster_selection_epsilon
         else:
@@ -887,10 +890,7 @@ def get_cluster_label_vector(tree, clusters, cluster_selection_epsilon, n_sample
             # Zero-lambda points are bridges between disconnected components.
             if label >= 0:
                 result[child] = label
-            elif len(clusters) == 1 and tree.lambda_val[i] >= cutoff:
-                if clusters[0] != root:
-                    # Preserve the previous root lookup for an invalid selection.
-                    raise KeyError(root)
+            elif root_selected and tree.lambda_val[i] >= cutoff:
                 result[child] = 0
     return result
 
