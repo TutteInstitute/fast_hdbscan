@@ -7,6 +7,7 @@ from numba.extending import intrinsic
 
 from .numba_kdtree import (
     _SHORT_LIST_SIZE,
+    _is_adaptive,
     _STACK_SIZE,
     _leaf_at,
     _leaf_distances,
@@ -140,91 +141,112 @@ def _home_distances(packed, start, end, tile):
             tile[i, j] = tile[j, i]
 
 
-# Match _query_point's arithmetic when inlining the short-list traversal.
-@numba.njit(parallel=True, fastmath=True, cache=NUMBA_CACHE)
-def _leaf_self_query(tree, k):
-    """Share the initial descent and distances within each query leaf."""
-    n_leaves = (len(tree.is_leaf) + 1) // 2
+@numba.njit(cache=NUMBA_CACHE)
+def _max_leaf_size(tree):
     max_size = 0
-    for rank in range(n_leaves):
+    for rank in range((len(tree.is_leaf) + 1) // 2):
         leaf = _leaf_at(tree, rank)
         max_size = max(max_size, tree.idx_end[leaf] - tree.idx_start[leaf])
+    return max_size
+
+
+def _make_leaf_query(short):
+    # Capture the row strategy before compilation. Numba can then discard the
+    # unused traversal while keeping the short list inline in the worker loop.
+    @numba.njit(parallel=True, fastmath=True, cache=NUMBA_CACHE)
+    def query(tree, k, max_size):
+        n_leaves = (len(tree.is_leaf) + 1) // 2
+        packed = tree.data[tree.idx_array]
+        # Keep rows for exact checks and the symmetric tile. Only 5D screens
+        # need another layout, shared by all workers for this query.
+        columns = packed
+        if not short and packed.shape[1] == 5 and (
+            _is_adaptive(tree) or k <= 16
+        ):
+            columns = np.ascontiguousarray(packed.T)
+        n = len(packed)
+        distances = np.empty((n, k), np.float32)
+        indices = np.empty((n, k), np.int32)
+        block = 8
+        for chunk in numba.prange((n_leaves + block - 1) // block):
+            first = chunk * block
+            stack = np.empty(_STACK_SIZE, np.int32)
+            bounds = np.empty(_STACK_SIZE, np.float32)
+            tile = np.empty((max_size, max_size), np.float32)
+            local_d = np.empty(_SHORT_LIST_SIZE, np.float32)
+            local_i = np.empty(_SHORT_LIST_SIZE, np.int32)
+            for rank in range(first, min(first + block, n_leaves)):
+                leaf = _leaf_at(tree, rank)
+                home = _query_start(tree, leaf)
+                start, end = tree.idx_start[leaf], tree.idx_end[leaf]
+                if home:
+                    _home_distances(packed, start, end, tile)
+                for pos in range(start, end):
+                    # Coordinates are sequential, but result rows are scattered.
+                    if not numba.config.DISABLE_JIT and pos + 4 < n:
+                        offset = tree.idx_array[pos + 4] * k
+                        _prefetch_write(distances, offset)
+                        _prefetch_write(indices, offset)
+                    # Each row is private and becomes scratch after the first scan.
+                    if short:
+                        # Keep the padded list local throughout the traversal.
+                        # Only scatter the requested prefix after the last update.
+                        local_d[:] = np.inf
+                        local_i[:] = -1
+                        _query_point_impl(
+                            tree,
+                            packed[pos],
+                            local_d,
+                            local_i,
+                            stack,
+                            bounds,
+                            packed,
+                            tile[pos - start],
+                            home,
+                            None,
+                            k,
+                        )
+                        row = tree.idx_array[pos]
+                        for col in range(k):
+                            idx = local_i[col]
+                            distances[row, col] = local_d[col]
+                            indices[row, col] = tree.idx_array[idx] if idx >= 0 else -1
+                        continue
+                    _packed_row(
+                        tree,
+                        packed,
+                        pos,
+                        distances,
+                        indices,
+                        stack,
+                        bounds,
+                        tile[pos - start],
+                        home,
+                        columns,
+                    )
+        return distances, indices
+
+    return query
+
+
+_short_leaf_query = _make_leaf_query(True)
+_general_leaf_query = _make_leaf_query(False)
+
+
+def _leaf_self_query(tree, k):
+    """Share the initial descent and distances within each query leaf."""
+    max_size = _max_leaf_size(tree)
     # Bound per-worker storage to 16 KiB even for unusually large leaves.
     if max_size > 64:
         return _packed_self_query(tree, k)
-    packed = tree.data[tree.idx_array]
-    # Keep rows for exact checks and the symmetric tile. Only 5D screens
-    # need another layout, shared by all workers for this query.
-    columns = packed
-    if packed.shape[1] == 5 and (hasattr(tree, "leaves") or k <= 16):
-        columns = np.ascontiguousarray(packed.T)
-    n = len(packed)
-    short = (
+    if (
         not numba.config.DISABLE_JIT
-        and not hasattr(tree, "leaves")
-        and 2 <= packed.shape[1] <= 3
+        and not _is_adaptive(tree)
+        and 2 <= tree.data.shape[1] <= 3
         and k <= _SHORT_LIST_SIZE
-    )
-    distances = np.empty((n, k), np.float32)
-    indices = np.empty((n, k), np.int32)
-    block = 8
-    for chunk in numba.prange((n_leaves + block - 1) // block):
-        first = chunk * block
-        stack = np.empty(_STACK_SIZE, np.int32)
-        bounds = np.empty(_STACK_SIZE, np.float32)
-        tile = np.empty((max_size, max_size), np.float32)
-        local_d = np.empty(_SHORT_LIST_SIZE, np.float32)
-        local_i = np.empty(_SHORT_LIST_SIZE, np.int32)
-        for rank in range(first, min(first + block, n_leaves)):
-            leaf = _leaf_at(tree, rank)
-            home = _query_start(tree, leaf)
-            start, end = tree.idx_start[leaf], tree.idx_end[leaf]
-            if home:
-                _home_distances(packed, start, end, tile)
-            for pos in range(start, end):
-                # Coordinates are sequential, but result rows are scattered.
-                if not numba.config.DISABLE_JIT and pos + 4 < n:
-                    offset = tree.idx_array[pos + 4] * k
-                    _prefetch_write(distances, offset)
-                    _prefetch_write(indices, offset)
-                # Each row is private and becomes scratch after the first scan.
-                if short:
-                    # Keep the padded list local throughout the traversal.
-                    # Only scatter the requested prefix after the last update.
-                    local_d[:] = np.inf
-                    local_i[:] = -1
-                    _query_point_impl(
-                        tree,
-                        packed[pos],
-                        local_d,
-                        local_i,
-                        stack,
-                        bounds,
-                        packed,
-                        tile[pos - start],
-                        home,
-                        None,
-                        k,
-                    )
-                    row = tree.idx_array[pos]
-                    for col in range(k):
-                        idx = local_i[col]
-                        distances[row, col] = local_d[col]
-                        indices[row, col] = tree.idx_array[idx] if idx >= 0 else -1
-                    continue
-                _packed_row(
-                    tree,
-                    packed,
-                    pos,
-                    distances,
-                    indices,
-                    stack,
-                    bounds,
-                    tile[pos - start],
-                    home,
-                    columns,
-                )
-    return distances, indices
+    ):
+        return _short_leaf_query(tree, k, max_size)
+    return _general_leaf_query(tree, k, max_size)
 
 
 @numba.njit(inline="always", cache=NUMBA_CACHE)

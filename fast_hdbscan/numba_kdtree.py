@@ -4,7 +4,7 @@ from collections import namedtuple
 import numba
 import numpy as np
 from llvmlite import ir
-from numba.extending import intrinsic
+from numba.extending import intrinsic, overload
 
 from .variables import NUMBA_CACHE
 
@@ -683,28 +683,52 @@ _STACK_SIZE = 32
 _SELF_QUERY_WIDTH = 65
 
 
-@numba.njit(inline="always")
+# Resolve these layout choices from the named tuple type. This also works
+# on Numba 0.56, which cannot compile hasattr in nopython mode.
+def _is_adaptive(tree):
+    return hasattr(tree, "leaves")
+
+
+@overload(_is_adaptive)
+def _is_adaptive_overload(tree):
+    adaptive = "leaves" in tree.fields
+    return lambda tree: adaptive
+
+
 def _left_child(tree, node):
-    # Both layouts allocate siblings together, left first. Numba resolves
-    # the layout at compile time from the tree's named tuple type.
-    if hasattr(tree, "children"):
-        return tree.children[node]
-    return 2 * node + 1
+    return tree.children[node] if _is_adaptive(tree) else 2 * node + 1
 
 
-@numba.njit(inline="always")
+@overload(_left_child, inline="always")
+def _left_child_overload(tree, node):
+    if "children" in tree.fields:
+        return lambda tree, node: tree.children[node]
+    return lambda tree, node: 2 * node + 1
+
+
 def _parent(tree, node):
-    if hasattr(tree, "parents"):
-        return tree.parents[node]
-    return (node - 1) // 2
+    return tree.parents[node] if _is_adaptive(tree) else (node - 1) // 2
 
 
-@numba.njit(inline="always")
+@overload(_parent, inline="always")
+def _parent_overload(tree, node):
+    if "parents" in tree.fields:
+        return lambda tree, node: tree.parents[node]
+    return lambda tree, node: (node - 1) // 2
+
+
 def _leaf_at(tree, rank):
     """Translate a position in spatial order to its node index."""
-    if hasattr(tree, "leaves"):
+    if _is_adaptive(tree):
         return tree.leaves[rank]
     return len(tree.is_leaf) // 2 + np.intp(rank)
+
+
+@overload(_leaf_at, inline="always")
+def _leaf_at_overload(tree, rank):
+    if "leaves" in tree.fields:
+        return lambda tree, rank: tree.leaves[rank]
+    return lambda tree, rank: len(tree.is_leaf) // 2 + np.intp(rank)
 
 
 @numba.njit(inline="always")
@@ -716,7 +740,12 @@ def _short_box_distance(lo, hi, point, dim):
     return distance
 
 
-@numba.njit(inline="always")
+# Numba 0.56 deep-copies the IR at every level of nested inlining. Break
+# up the traversal on that release to bound compiler time and memory.
+_QUERY_INLINE = "never" if numba.version_info[:2] <= (0, 56) else "always"
+
+
+@numba.njit(inline=_QUERY_INLINE, cache=NUMBA_CACHE)
 def _node_distance(tree, node, point, leaf_query):
     lo = tree.node_bounds[0, node]
     hi = tree.node_bounds[1, node]
@@ -893,7 +922,7 @@ def _first_set_bit(typingctx, bits):
     return numba.types.int64(bits), codegen
 
 
-@numba.njit(inline="always")
+@numba.njit(inline=_QUERY_INLINE, fastmath=True, cache=NUMBA_CACHE)
 def _screen_leaf(
     packed, point, start, end, distances, indices, limit, dim, columns=None
 ):
@@ -973,7 +1002,7 @@ def _query_point(
     )
 
 
-@numba.njit(inline="always")
+@numba.njit(inline=_QUERY_INLINE, fastmath=True, cache=NUMBA_CACHE)
 def _query_point_impl(
     tree,
     point,
@@ -1016,7 +1045,7 @@ def _query_point_impl(
                     and home is not None
                     and (
                         # Adaptive trees serve only the short 4D and 5D scans.
-                        hasattr(tree, "leaves")
+                        _is_adaptive(tree)
                         or (dim == 4 and len(distances) <= 10)
                         or (dim == 5 and len(distances) <= 16)
                     )

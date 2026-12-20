@@ -254,8 +254,12 @@ as stored. This preserves HDBSCAN's existing tie order. Earlier versions
 of PLSCAN sorted by weight alone, so equal-weight edges can now lead to
 different cluster memberships, strengths, or numbers of layers.
 
-The first import of the package will take a while, as numba functions will be compiled for the first time. 
-These functions are cached by default; you can tell numba to ignore the cache by setting the environment variable ``FAST_HDBSCAN_NUMBA_CACHE`` to 'false'.
+On first import, Numba compiles the main kernels for dense 2D and 3D
+data with small neighbor lists. The first fit can compile additional
+functions, especially for sample weights, larger neighbor lists, higher
+dimensions or alternative MST algorithms. Numba caches compiled functions
+by default. Set ``FAST_HDBSCAN_NUMBA_CACHE=false`` before importing the
+package to disable its disk cache.
 
 Aternatively, you can use the ``PLSCAN`` class to perform automated multiscale clustering:
 
