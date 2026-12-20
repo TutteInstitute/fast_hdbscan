@@ -115,7 +115,7 @@ stages:
 
         - script: |
             python -m pip install -U uv
-            uv sync --group cicd
+            uv sync --group cicd --extra nndescent
           env:
             # Ensure that the LLVM_CONFIG environment variable is available during installation
             LLVM_CONFIG: $(LLVM_CONFIG)
@@ -123,7 +123,7 @@ stages:
           displayName: 'Install package and dependencies'
 
         - script: |
-            uv run pytest fast_hdbscan/tests --show-capture=no -v --disable-warnings --junitxml=junit/test-results.xml --cov=fast_hdbscan/ --cov-report=xml --cov-report=html
+            uv run --no-sync python -m pytest fast_hdbscan/tests benchmarking/test_mst_probe.py --show-capture=no -v --disable-warnings --junitxml=junit/test-results.xml --cov=fast_hdbscan/ --cov-report=xml --cov-report=html
           displayName: 'Run tests'
 
         - task: PublishTestResults@2

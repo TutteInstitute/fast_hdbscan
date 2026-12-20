@@ -79,8 +79,8 @@ point or leaf traversal. It switches from point to leaf queries at
 1,000 rows in 1D–4D, at 2,000 rows in 5D (1,000 for ``min_samples=1``),
 and at 192 rows in 6D–30D.
 
-With ``fast_hdbscan[nndescent]`` installed, ``"auto"`` can select
-``"boruvka_nndescent"`` in place of the leaf traversal on large inputs.
+On Python 3.11 or newer, install ``fast_hdbscan[nndescent]`` to let
+``"auto"`` select ``"boruvka_nndescent"`` in place of the leaf traversal.
 This applies to dense, unweighted Euclidean data with at least 100,000
 rows, 6–30 columns, ``5 <= min_samples <= 16``, no custom metric
 arguments and ``knn_k=None``.
@@ -164,9 +164,9 @@ Euclidean distances directly.
 
 For high-dimensional vectors and other distance metrics, use
 ``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN to select
-approximate Borůvka directly.
-Install ``fast_hdbscan[nndescent]`` and supply dense, unweighted features
-with a finite, symmetric distance and ``1 <= min_samples < n_samples``.
+approximate Borůvka directly. This requires Python 3.11 or newer and
+``fast_hdbscan[nndescent]``. Supply dense, unweighted features with a
+finite, symmetric distance and ``1 <= min_samples < n_samples``.
 
 .. code:: python
 

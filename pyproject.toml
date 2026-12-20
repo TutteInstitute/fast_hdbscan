@@ -31,7 +31,7 @@ dependencies = [
 Homepage = "https://github.com/TutteInstitute/fast_hdbscan"
 
 [project.optional-dependencies]
-nndescent = ["pynndescent>=0.8"]
+nndescent = ["pynndescent>=0.8; python_version >= '3.11'"]
 
 [dependency-groups]
 cicd = ["pytest", "pytest-azurepipelines", "pytest-cov"]

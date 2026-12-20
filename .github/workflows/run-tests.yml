@@ -35,7 +35,8 @@ jobs:
       with:
         python-version: "${{ matrix.python-version }}"
     - name: Install package and dependencies
-      run: |-
-        uv sync --group cicd
+      run: uv sync --group cicd --extra nndescent
+    - name: Verify PyNNDescent is importable
+      run: uv run --no-sync python -c "import pynndescent; print(pynndescent.__version__)"
     - name: Run tests
-      run: uv run pytest fast_hdbscan/tests --show-capture=no -v --disable-warnings
+      run: uv run --no-sync python -m pytest fast_hdbscan/tests benchmarking/test_mst_probe.py --show-capture=no -v --disable-warnings
