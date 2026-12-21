@@ -344,6 +344,7 @@ def build_cluster_layers(
     knn_k=None,
     cannot_link=None,
     validate_cannot_link=True,
+    cannot_link_groups=None,
     metric_kwds=None,
     verbose=False,
     return_best_layer=False,
@@ -368,6 +369,7 @@ def build_cluster_layers(
         knn_k=knn_k,
         cannot_link=cannot_link,
         validate_cannot_link=validate_cannot_link,
+        cannot_link_groups=cannot_link_groups,
         metric_kwds=metric_kwds,
     )
     if n_samples == 1:
