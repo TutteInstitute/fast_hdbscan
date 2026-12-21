@@ -7,3 +7,4 @@ ipykernel
 nbsphinx
 numpydoc
 sphinx_rtd_theme
+tomli; python_version < "3.11"
