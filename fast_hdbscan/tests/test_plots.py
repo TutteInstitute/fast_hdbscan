@@ -105,6 +105,47 @@ def test_networkx_output_formats(model):
     assert model.minimum_spanning_tree_.to_networkx().number_of_nodes() == X.shape[0]
 
 
+def test_mst_uses_original_row_ids(model):
+    raw = np.insert(X, [0, 50], np.nan, axis=0)
+    rows = np.flatnonzero(np.isfinite(raw[:, 0]))
+    fit = HDBSCAN(min_cluster_size=10).fit(raw)
+    expected = model.minimum_spanning_tree_.to_numpy()
+    expected[:, :2] = rows[expected[:, :2].astype(int)]
+    np.testing.assert_array_equal(fit.minimum_spanning_tree_.to_numpy(), expected)
+    np.testing.assert_array_equal(fit._min_spanning_tree, model._min_spanning_tree)
+
+    branches = fast_hdbscan.branches.BranchDetector().fit(fit)
+    for points, tree in zip(branches.cluster_points_, branches.spanning_trees_):
+        assert np.isin(tree.to_numpy()[:, :2], points).all()
+
+
+def test_mst_export_formats():
+    pytest.importorskip("pandas")
+    pytest.importorskip("networkx")
+    raw = np.insert(X, 5, np.inf, axis=0)
+    tree = HDBSCAN().fit(raw).minimum_spanning_tree_
+    np.testing.assert_array_equal(tree.to_pandas().to_numpy(), tree.to_numpy())
+    graph = tree.to_networkx()
+    assert set(graph) == set(range(len(raw))) - {5}
+    for i in graph:
+        np.testing.assert_array_equal(graph.nodes[i]["data"], raw[i])
+    for left, right, distance in tree.to_numpy():
+        assert graph[left][right]["weight"] == distance
+
+
+def test_mst_plot_skips_missing_rows(plt):
+    raw = np.insert(X, [0, 50], np.nan, axis=0)
+    rows = np.flatnonzero(np.isfinite(raw[:, 0]))
+    tree = HDBSCAN().fit(raw).minimum_spanning_tree_
+    ids = np.arange(len(raw))
+    axis = tree.plot(node_color=ids, node_size=ids + 1, colorbar=False)
+    edges, points = axis.collections
+    np.testing.assert_array_equal(points.get_array(), rows)
+    np.testing.assert_array_equal(points.get_sizes(), rows + 1)
+    endpoints = tree.to_numpy()[:, :2].astype(int)
+    np.testing.assert_allclose(edges.get_segments(), raw[endpoints])
+
+
 def test_condensed_tree_get_plot_data_selected_clusters(model):
     data = model.condensed_tree_.get_plot_data()
     assert set(data) == {

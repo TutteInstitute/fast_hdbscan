@@ -1247,7 +1247,9 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         )
         if self._min_spanning_tree is not None:
             if self._raw_data is not None:
-                return MinimumSpanningTree(self._min_spanning_tree, self._raw_data)
+                return MinimumSpanningTree(
+                    self._min_spanning_tree, self._raw_data, self._finite_index
+                )
             else:
                 warn(
                     "No raw data is available; this may be due to using"
