@@ -105,34 +105,34 @@ def _auto_euclidean_algorithm(data, min_samples, knn_k, sample_weights, metric_k
 
 
 # Simplified version of sklearn's check_sample_weight
+@np.errstate(over="ignore")  # Validate finiteness after conversion to float32.
 def _check_sample_weight(
     sample_weight,
     X,
     dtype,
     *,
+    ensure_non_negative=True,
     copy=False,
     allow_all_zero_weights=False,
 ):
     n_samples = X.shape[0]
 
     if isinstance(sample_weight, numbers.Number):
-        if not isinstance(sample_weight, numbers.Real) or sample_weight < 0:
+        if not isinstance(sample_weight, numbers.Real):
             raise ValueError("Sample weights must be finite and non-negative.")
-        with np.errstate(over="ignore"):
-            sample_weight = np.full(n_samples, sample_weight, dtype=dtype)
+        sample_weight = np.full(n_samples, sample_weight, dtype=dtype)
     else:
-        # Check the converted values below, including overflow to infinity.
-        with np.errstate(over="ignore"):
-            sample_weight = check_array(
-                sample_weight,
-                accept_sparse=False,
-                ensure_2d=False,
-                ensure_all_finite=False,
-                dtype=dtype,
-                order="C",
-                copy=copy,
-                input_name="sample_weight",
-            )
+        sample_weight = check_array(
+            sample_weight,
+            accept_sparse=False,
+            ensure_2d=False,
+            ensure_all_finite=False,
+            force_writeable=True,
+            dtype=dtype,
+            order="C",
+            copy=copy,
+            input_name="sample_weight",
+        )
         if sample_weight.ndim != 1:
             raise ValueError(
                 f"Sample weights must be 1D array or scalar, got "
@@ -147,16 +147,17 @@ def _check_sample_weight(
                 )
             )
 
-    maximum = sample_weight.max(initial=0)
-    if not np.isfinite(maximum) or sample_weight.min(initial=0) < 0:
+    if not np.isfinite(sample_weight).all() or (
+        ensure_non_negative and sample_weight.min(initial=0) < 0
+    ):
         raise ValueError("Sample weights must be finite and non-negative.")
-    if not allow_all_zero_weights and maximum == 0:
-        raise ValueError("Sample weights must contain at least one non-zero number.")
 
-    # The compiled Boruvka entry point requires a writable float32 buffer.
-    # Never change the flags of caller-owned arrays or read-only memory maps.
-    if not sample_weight.flags.writeable:
-        return sample_weight.copy()
+    if not allow_all_zero_weights:
+        if np.all(sample_weight == 0):
+            raise ValueError(
+                "Sample weights must contain at least one non-zero number."
+            )
+
     return sample_weight
 
 
