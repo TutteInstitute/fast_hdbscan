@@ -181,6 +181,40 @@ def to_numpy_rec_array(named_tuple_tree):
     return result
 
 
+def _validate_constraint_options(algorithm, cannot_link, cannot_link_groups):
+    if cannot_link is not None and cannot_link_groups is not None:
+        raise ValueError(
+            "cannot_link and cannot_link_groups are mutually exclusive. "
+            "Provide one or the other, not both."
+        )
+
+    has_constraints = cannot_link is not None or cannot_link_groups is not None
+    if has_constraints and algorithm != "kruskal":
+        raise ValueError(
+            "cannot_link constraints are only supported with "
+            "algorithm='kruskal'. Got algorithm=%r." % algorithm
+        )
+
+
+def _fit_constraints(params, n, index):
+    """Restrict fit-local constraints to the retained rows, preserving group ids."""
+    if params["cannot_link"] is not None:
+        from .kruskal import _check_cannot_link_shape
+
+        matrix = params["cannot_link"]
+        _check_cannot_link_shape(matrix, n)
+        if index is not None:
+            params["cannot_link"] = matrix.tocsr()[index][:, index]
+    elif params["cannot_link_groups"] is not None and (index is not None or n == 1):
+        # Kruskal already checks full-size groups during MST construction.
+        # Singletons skip that step, and filtered fits need a raw length check.
+        from .kruskal import _validate_cannot_link_groups
+
+        groups, _ = _validate_cannot_link_groups(params["cannot_link_groups"], n)
+        if index is not None:
+            params["cannot_link_groups"] = groups[index]
+
+
 def _finite_rows(X, sample_weight, y=None):
     """Filter dense feature rows and return their positions in the raw input."""
     if sample_weight is not None:
@@ -635,18 +669,7 @@ def compute_minimum_spanning_tree(
     """
     _validate_mst_algorithm(algorithm, metric, knn_k)
 
-    if cannot_link is not None and cannot_link_groups is not None:
-        raise ValueError(
-            "cannot_link and cannot_link_groups are mutually exclusive. "
-            "Provide one or the other, not both."
-        )
-
-    _has_cl = cannot_link is not None or cannot_link_groups is not None
-    if _has_cl and algorithm != "kruskal":
-        raise ValueError(
-            "cannot_link constraints are only supported with "
-            "algorithm='kruskal'. Got algorithm=%r." % algorithm
-        )
+    _validate_constraint_options(algorithm, cannot_link, cannot_link_groups)
 
     if metric == "precomputed":
         if sample_weights is not None:
@@ -1035,6 +1058,9 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
             raise ValueError(
                 f"algorithm={self.algorithm!r} requires dense Euclidean data."
             )
+        _validate_constraint_options(
+            self.algorithm, self.cannot_link, self.cannot_link_groups
+        )
         finite_index = None
         if self.metric == "precomputed":
             # Precomputed sparse graph path: skip dense feature-matrix validations.
@@ -1115,6 +1141,7 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
 
         kwargs = self.get_params()
         kwargs.pop("prediction_data")
+        _fit_constraints(kwargs, X.shape[0], finite_index)
 
         (
             self.labels_,
@@ -1428,19 +1455,24 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         ``knn_k`` values follow the default dispatch.
         The experimental leaf-query and WSPD backends require dense Euclidean
         data and ``knn_k=None``. WSPD requires unweighted input.
-        ``'kruskal'`` is required when using ``cannot_link`` constraints.
+        ``'kruskal'`` is required for both forms of cannot-link constraints.
 
     knn_k : int or None, default=None
         Number of nearest neighbours to compute when building the MST.
         When ``None``, a suitable default is chosen automatically.
 
-    cannot_link : array-like or None, default=None
-        An array of pairs ``(i, j)`` of sample indices that must not be
-        placed in the same cluster.  Only supported with
-        ``algorithm='kruskal'``.
+    cannot_link : scipy sparse matrix or None, default=None
+        Nonzero entries of this square matrix forbid the corresponding
+        input rows from sharing a cluster. Supply constraints in original
+        row order, including rows with non-finite features.
 
     validate_cannot_link : bool, default=True
-        Whether to validate ``cannot_link`` constraints before clustering.
+        Whether to symmetrize ``cannot_link`` before clustering. If false,
+        supply a symmetric CSR matrix.
+
+    cannot_link_groups : array-like of int or None, default=None
+        Rows with the same non-negative group id cannot share a cluster.
+        Use -1 for unconstrained rows. Mutually exclusive with ``cannot_link``.
 
     metric_kwds : dict or None, default=None
         Additional keyword arguments to pass to the distance metric.
@@ -1516,6 +1548,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         knn_k: Optional[int] = None,
         cannot_link=None,
         validate_cannot_link: bool = True,
+        cannot_link_groups=None,
         metric_kwds: Optional[dict] = None,
         verbose=False,
     ):
@@ -1531,6 +1564,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         self.knn_k = knn_k
         self.cannot_link = cannot_link
         self.validate_cannot_link = validate_cannot_link
+        self.cannot_link_groups = cannot_link_groups
         self.metric_kwds = metric_kwds
         self.verbose = verbose
 
@@ -1563,11 +1597,9 @@ class PLSCAN(ClusterMixin, BaseEstimator):
 
         _validate_mst_algorithm(self.algorithm, self.metric, self.knn_k)
 
-        if self.cannot_link is not None and self.algorithm != "kruskal":
-            raise ValueError(
-                "cannot_link constraints are only supported with "
-                "algorithm='kruskal'. Got algorithm=%r." % self.algorithm
-            )
+        _validate_constraint_options(
+            self.algorithm, self.cannot_link, self.cannot_link_groups
+        )
 
     def fit_predict(self, X, y=None, sample_weight=None, **fit_params):
         """Fit the model and return cluster labels.
@@ -1625,6 +1657,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             )
 
         kwargs = self.get_params()
+        _fit_constraints(kwargs, X.shape[0], self._finite_index)
 
         (
             self.cluster_layers_,

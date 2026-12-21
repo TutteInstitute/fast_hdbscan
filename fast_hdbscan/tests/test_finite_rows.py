@@ -2,6 +2,8 @@
 
 import numpy as np
 import pytest
+from scipy.sparse import coo_matrix, csr_matrix
+from scipy.spatial.distance import cdist
 from sklearn.base import clone
 from sklearn.datasets import make_blobs
 
@@ -109,3 +111,72 @@ def test_two_finite_rows_restore_linkage_root(rows):
     np.testing.assert_array_equal(linkage[1:, 1], [5, 6, 7])
     np.testing.assert_array_equal(linkage[:, 3], [2, 3, 4, 5])
     assert np.isposinf(linkage[1:, 2]).all()
+
+
+@pytest.mark.parametrize("mode", ["groups", "pairwise", "trusted_csr"])
+def test_constraints_use_original_rows_and_survive_refit(estimator, data, mode):
+    x, rows, _ = data
+    # Points 0 and 3 are normally co-clustered. Their raw ids straddle a gap.
+    i, j = rows[[0, 3]]
+    if mode == "groups":
+        groups = np.full(len(x), -1)
+        groups[[0, i, j]] = 9
+        opts = dict(cannot_link_groups=groups.tolist())
+        filtered = dict(cannot_link_groups=groups[rows])
+    else:
+        matrix = coo_matrix(([True, True], ([0, i], [i, j])), shape=(len(x), len(x)))
+        if mode == "trusted_csr":
+            matrix = (matrix + matrix.T).tocsr()
+        opts = dict(cannot_link=matrix, validate_cannot_link=mode == "pairwise")
+        filtered = dict(opts, cannot_link=matrix.tocsr()[rows][:, rows])
+    unrestrained = estimator(algorithm="kruskal").fit_predict(x[rows])
+    assert unrestrained[0] == unrestrained[3] >= 0
+    model = estimator(algorithm="kruskal", **opts)
+    full = clone(model).fit(x)
+    clean = estimator(algorithm="kruskal", **filtered).fit(x[rows])
+    assert_same_fit(full, clean, rows)
+    for layer in getattr(full, "cluster_layers_", [full.labels_]):
+        assert layer[i] < 0 or layer[i] != layer[j]
+    repaired = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+    np.testing.assert_array_equal(
+        full.fit_predict(repaired), model.fit_predict(repaired)
+    )
+    assert full._finite_index is None
+
+
+def test_validate_before_filtering(estimator):
+    for opts, message in [
+        (dict(cannot_link_groups=[0, 0]), "length"),
+        (dict(cannot_link_groups=[0, -2, 0]), ">= -1"),
+        (dict(cannot_link=csr_matrix((2, 2))), "shape"),
+        (dict(cannot_link=csr_matrix((4, 4)), validate_cannot_link=False), "shape"),
+        (dict(cannot_link=np.ones((3, 3))), "sparse"),
+        (
+            dict(cannot_link=csr_matrix((3, 3)), cannot_link_groups=[0] * 3),
+            "mutually exclusive",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            estimator(algorithm="kruskal", **opts).fit([[0.0], [np.nan], [1.0]])
+    with pytest.raises(ValueError, match="kruskal"):
+        estimator(cannot_link_groups=[0, -1, 0]).fit([[0.0], [np.nan], [1.0]])
+    with pytest.raises(ValueError, match="length"):
+        estimator(algorithm="kruskal", cannot_link_groups=[0, 0]).fit([[0.0]])
+    with pytest.raises(ValueError, match="shape"):
+        estimator(
+            algorithm="kruskal",
+            cannot_link=csr_matrix((4, 4)),
+            validate_cannot_link=False,
+        ).fit([[0.0], [1.0]])
+
+
+def test_precomputed_groups_match_pairwise(estimator, data):
+    x, rows, _ = data
+    graph = csr_matrix(cdist(x[rows], x[rows]))
+    groups = np.full(len(rows), -1)
+    groups[[0, 3]] = 2
+    model = estimator(metric="precomputed", algorithm="kruskal")
+    matrix = csr_matrix(([True], ([0], [3])), shape=graph.shape)
+    expected = clone(model).set_params(cannot_link=matrix).fit_predict(graph)
+    actual = model.set_params(cannot_link_groups=groups).fit_predict(graph)
+    np.testing.assert_array_equal(actual, expected)
