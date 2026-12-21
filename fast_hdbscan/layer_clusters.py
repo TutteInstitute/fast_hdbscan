@@ -162,13 +162,18 @@ def binary_search_for_n_clusters(
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def min_cluster_size_barcode(cluster_tree, n_points, min_size):
+def min_cluster_size_barcode(cluster_tree, n_points, min_size, weighted=True):
+    """Return size intervals, parent IDs and optional split weights.
+
+    Keep the original split weights for callers of this helper. PLSCAN
+    requests unit weights by default.
+    """
     n_nodes = cluster_tree.child[-1] - n_points + 1
     parents = np.empty(n_nodes, dtype=np.int32)
-    lambda_deaths = np.empty(n_nodes, dtype=np.float32)
+    weights = np.ones(n_nodes, dtype=np.float32)
     size_deaths = np.empty(n_nodes, dtype=np.float32)
     size_births = np.full(n_nodes, min_size, dtype=np.float32)
-    lambda_deaths[0] = 0
+    weights[0] = 0
     size_deaths[0] = n_points
     parents[0] = n_points
 
@@ -176,52 +181,67 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size):
     n_rows = cluster_tree.child.shape[0]
     for idx in range(n_rows - 1, 0, -2):
         out_idx = cluster_tree.child[idx] - n_points
+        parent = cluster_tree.parent[idx] - n_points
         parents[out_idx - 1 : out_idx + 1] = cluster_tree.parent[idx]
         lv = cluster_tree.lambda_val[idx]
-        if lv > 0.0:
-            lambda_deaths[out_idx - 1 : out_idx + 1] = np.exp(-1.0 / lv)
-        else:
-            # lambda_val == 0 means infinite distance (disconnected components);
-            # treat as if the split happened at the very bottom of the hierarchy.
-            lambda_deaths[out_idx - 1 : out_idx + 1] = 0.0
+        if lv == 0:
+            # An infinite bridge joins independent components. Each ends
+            # at its own size, and their artificial parent is never a leaf.
+            size_births[parent] = n_points
+            for row in (idx - 1, idx):
+                child = cluster_tree.child[row] - n_points
+                if size_births[child] == n_points:
+                    # Another artificial join lower down the bridge chain.
+                    size_births[child] = min_size
+                    size_deaths[child] = min_size
+                else:
+                    size_deaths[child] = cluster_tree.child_size[row]
+                if weighted:
+                    weights[child] = 0
+            continue
+        if weighted:
+            weights[out_idx - 1 : out_idx + 1] = np.exp(-1.0 / lv)
 
         death_size = cluster_tree.child_size[idx - 1 : idx + 1].min()
         size_deaths[out_idx - 1 : out_idx + 1] = death_size
-        size_births[cluster_tree.parent[idx] - n_points] = max(
+        size_births[parent] = max(
             size_births[out_idx - 1], size_births[out_idx], death_size
         )
 
-    return size_births, size_deaths, parents, lambda_deaths
+    return size_births, size_deaths, parents, weights
 
 
-def compute_total_persistence(births, deaths, lambda_deaths):
-    # Use NumPy's existing sort instead of compiling a separate unique kernel.
-    sizes = np.unique(births)
+def compute_total_persistence(births, deaths, lambda_deaths=None):
+    """Sum active size lifetimes, optionally weighted, at every change point."""
+    # The root at index zero is a sentinel and has no size lifetime.
+    sizes = np.union1d(births[1:], deaths[1:])
+    if lambda_deaths is None:
+        lambda_deaths = np.ones_like(births)
     return sizes, _sum_persistence(births, deaths, lambda_deaths, sizes)
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _sum_persistence(births, deaths, lambda_deaths, sizes):
-    # Active at sizes in [birth, death). Keep accumulation in cluster order.
-    total_persistence = np.zeros(sizes.shape[0], dtype=np.float32)
-
+def _sum_persistence(births, deaths, weights, sizes):
+    # Record both ends of [birth, death) instead of visiting every cut
+    # spanned by a long-lived cluster. Accumulate differences in float64.
+    scores = np.zeros(len(sizes), dtype=np.float64)
     for i in range(1, len(births)):
-        birth = births[i]
-        death = deaths[i]
-        lambda_death = lambda_deaths[i]
-
+        birth, death = births[i], deaths[i]
         if death <= birth:
             continue
+        value = (np.float64(death) - birth) * weights[i]
+        start = 0 if birth == sizes[0] else np.searchsorted(sizes, birth)
+        stop = np.searchsorted(sizes, death)
+        scores[start] += value
+        scores[stop] -= value
 
-        # Most intervals start at the minimum size. Stop at the end of
-        # the interval as we accumulate, avoiding a separate death lookup.
-        k = 0 if birth == sizes[0] else np.searchsorted(sizes, birth)
-        value = (death - birth) * lambda_death
-        while k < len(sizes) and sizes[k] < death:
-            total_persistence[k] += value
-            k += 1
-
-    return total_persistence
+    total = 0.0
+    for i in range(len(scores)):
+        total += scores[i]
+        scores[i] = max(0.0, total)
+    if len(scores):
+        scores[-1] = 0.0  # No interval survives the final death.
+    return scores.astype(np.float32)
 
 
 def extract_clusters_by_id(condensed_tree, selected_ids, deaths=None):
@@ -261,30 +281,39 @@ def select_diverse_peaks(
     min_similarity_threshold=0.2,
     max_layers=10,
 ):
-    if len(peaks) == 0:
+    """Reserve the first global maximum before filtering other local peaks."""
+    if max_layers <= 0 or len(total_persistence) == 0:
         return np.empty(0, dtype=np.int64)
 
-    # Sort peaks by persistence (highest first)
-    peak_persistence = total_persistence[peaks]
-    sorted_indices = np.argsort(peak_persistence)[::-1]
-    sorted_peaks = peaks[sorted_indices]
+    best = np.argmax(total_persistence)
+    if total_persistence[best] <= 0:
+        return np.empty(0, dtype=np.int64)
 
-    # Pre-allocate arrays for selected peaks and births
-    selected_peaks = np.empty(max_layers, dtype=np.int64)
-    selected_births = np.empty(max_layers, dtype=np.float64)
-    n_selected = 0
+    # find_peaks omits endpoints and returns the midpoint of a plateau.
+    # Keep its other peaks, skipping the entire plateau of the winner.
+    end = best + 1
+    while end < len(sizes) and total_persistence[end] == total_persistence[best]:
+        end += 1
 
-    for i in range(len(sorted_peaks)):
-        if n_selected >= max_layers:
+    limit = min(max_layers, len(peaks) + 1)
+    selected_peaks = np.empty(limit, dtype=np.int64)
+    selected_peaks[0] = best
+    n_selected = 1
+    if limit == 1:
+        return selected_peaks
+
+    for i in np.argsort(total_persistence[peaks])[::-1]:
+        if n_selected >= limit:
             break
-
-        peak = sorted_peaks[i]
+        peak = peaks[i]
+        if best <= peak < end:
+            continue
         birth_size = sizes[peak]
 
         # Check similarity with already selected peaks
         is_diverse = True
         for j in range(n_selected):
-            selected_birth = selected_births[j]
+            selected_birth = sizes[selected_peaks[j]]
             similarity = estimate_cluster_similarity(
                 births, deaths, birth_size, selected_birth
             )
@@ -294,7 +323,6 @@ def select_diverse_peaks(
 
         if is_diverse:
             selected_peaks[n_selected] = peak
-            selected_births[n_selected] = birth_size
             n_selected += 1
 
     return selected_peaks[:n_selected]
@@ -309,6 +337,7 @@ def build_cluster_layers(
     reproducible=False,
     layer_similarity_threshold=0.2,
     max_layers=10,
+    persistence_measure="size",
     sample_weights=None,
     metric="euclidean",
     algorithm="boruvka",
@@ -317,14 +346,15 @@ def build_cluster_layers(
     validate_cannot_link=True,
     metric_kwds=None,
     verbose=False,
+    return_best_layer=False,
 ):
     from .hdbscan import compute_minimum_spanning_tree
 
+    if persistence_measure not in ("size", "weighted"):
+        raise ValueError("persistence_measure must be 'size' or 'weighted'.")
+
     n_samples = data.shape[0]
     min_cluster_size = base_min_cluster_size
-    cluster_layers = []
-    membership_strength_layers = []
-    persistence_scores = []
 
     if verbose:
         print("Computing MST ...")
@@ -340,6 +370,17 @@ def build_cluster_layers(
         validate_cannot_link=validate_cannot_link,
         metric_kwds=metric_kwds,
     )
+    if n_samples == 1:
+        # There are no edges, so even the base condensed tree is empty.
+        result = (
+            [np.array([-1], dtype=np.intp)],
+            [np.zeros(1, dtype=np.float32)],
+            [0.0],
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
+        return (*result, 0) if return_best_layer else result
+
     finite_core = core_distances[np.isfinite(core_distances)]
     if len(finite_core) > 0:
         mean_core_distance = np.mean(finite_core)
@@ -380,75 +421,74 @@ def build_cluster_layers(
             condensed_tree, leaves, clusters, layer_deaths
         )
 
-    mask = condensed_tree.child >= n_samples
-    cluster_tree = mask_condensed_tree(condensed_tree, mask)
-    # points_tree = mask_condensed_tree(condensed_tree, ~mask)
-
-    # Check if cluster_tree is valid before processing
-    if len(cluster_tree.child) > 0 and cluster_tree.child[-1] >= n_samples:
-        births, deaths, parents, lambda_deaths = min_cluster_size_barcode(
-            cluster_tree, n_samples, min_cluster_size
+    cluster_tree = mask_condensed_tree(condensed_tree, condensed_tree.child >= n_samples)
+    if len(cluster_tree.child):
+        births, deaths, _, weights = min_cluster_size_barcode(
+            cluster_tree, n_samples, min_cluster_size, persistence_measure == "weighted"
         )
-        sizes, total_persistence = compute_total_persistence(
-            births, deaths, lambda_deaths
+        sizes, total_persistence = compute_total_persistence(births, deaths, weights)
+        peaks = select_diverse_peaks(
+            find_peaks(total_persistence),
+            total_persistence,
+            sizes,
+            births,
+            deaths,
+            min_similarity_threshold=layer_similarity_threshold,
+            max_layers=max_layers,
         )
-        peaks = find_peaks(total_persistence)
     else:
-        # Handle empty or invalid cluster tree
-        births = np.array([])
-        deaths = np.array([])
-        parents = np.array([])
-        lambda_deaths = np.array([])
-        sizes = np.array([])
-        total_persistence = np.array([])
-        peaks = np.array([], dtype=np.int64)
+        sizes = np.empty(0, dtype=np.float32)
+        total_persistence = np.empty(0, dtype=np.float32)
+        peaks = ()
 
-    # Always include the base layer (from initial condensed tree)
-    cluster_layers.append(clusters)
-    membership_strength_layers.append(strengths)
-    persistence_scores.append(0.0)  # Base layer gets 0 persistence score
+    # Keep the winner first until the final sort. A tied base layer can
+    # have different labels when some leaves die at the initial threshold.
+    if not len(peaks):
+        layers = [(clusters, strengths, 0.0)]
+    else:
+        base_ids = leaves - n_samples
+        first = sizes[peaks[0]]
+        active = np.flatnonzero((births <= first) & (first < deaths))
+        same_base = np.array_equal(active, base_ids)
+        if layer_deaths is None and (not same_base or len(peaks) > 1):
+            layer_deaths = cluster_deaths(condensed_tree)
 
-    # Select diverse peaks using hierarchical selection
-    selected_peaks = select_diverse_peaks(
-        peaks,
-        total_persistence,
-        sizes,
-        births,
-        deaths,
-        min_similarity_threshold=layer_similarity_threshold,
-        max_layers=max_layers - 1,  # Reserve one slot for base layer
-    )
+        if same_base:
+            layers = [(clusters, strengths, total_persistence[peaks[0]])]
+        else:
+            winner = extract_clusters_by_id(
+                condensed_tree, active + n_samples, layer_deaths
+            )
+            layers = [(*winner, total_persistence[peaks[0]])]
+            if max_layers > 1:
+                # The original leaves are not necessarily the active set
+                # at the first half-open cut. Score their own lifetimes.
+                lifetimes = deaths[base_ids].astype(np.float64) - births[base_ids]
+                score = np.dot(np.maximum(lifetimes, 0), weights[base_ids])
+                layers.append((clusters, strengths, np.float32(score)))
 
-    if len(selected_peaks) and layer_deaths is None:
-        layer_deaths = cluster_deaths(condensed_tree)
-    for peak in selected_peaks:
-        best_birth = sizes[peak]
-        persistence = total_persistence[peak]
-        selected_clusters = (
-            np.where((births <= best_birth) & (deaths > best_birth))[0] + n_samples
-        )
-        labels, strengths = extract_clusters_by_id(
-            condensed_tree, selected_clusters, layer_deaths
-        )
-        cluster_layers.append(labels)
-        membership_strength_layers.append(strengths)
-        persistence_scores.append(persistence)
+        for peak in peaks[1:]:
+            if len(layers) == max_layers:
+                break
+            size = sizes[peak]
+            active = np.flatnonzero((births <= size) & (size < deaths))
+            result = extract_clusters_by_id(
+                condensed_tree, active + n_samples, layer_deaths
+            )
+            layers.append((*result, total_persistence[peak]))
 
-    # Sort cluster layers by number of clusters (most clusters first)
-    n_clusters_per_layer = [layer.max() + 1 for layer in cluster_layers]
-    sorted_indices = np.argsort(n_clusters_per_layer)[::-1]  # Descending order
-
-    cluster_layers = [cluster_layers[i] for i in sorted_indices]
-    membership_strength_layers = [membership_strength_layers[i] for i in sorted_indices]
-    persistence_scores = [persistence_scores[i] for i in sorted_indices]
-
-    return (
-        cluster_layers,
-        membership_strength_layers,
-        persistence_scores,
+    # Expose layers from fine to coarse, independently of selection order.
+    order = sorted(range(len(layers)), key=lambda i: -layers[i][0].max())
+    result = (
+        [layers[i][0] for i in order],
+        [layers[i][1] for i in order],
+        [layers[i][2] for i in order],
         sizes,
         total_persistence,
     )
+    if return_best_layer:
+        return (*result, order.index(0))
+    return result
 
 
 @numba.njit(cache=NUMBA_CACHE)
