@@ -87,13 +87,49 @@ def _leaf_counts(linkage):
     return counts
 
 
-def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples):
+def _mass_search_bounds(linkage, sample_weights, target):
+    """Bracket a target leaf count using observed masses, never a mass-sized array."""
+    # Each split contributes one extra leaf at every cut up to the smaller
+    # child's mass. Point ids index the weights, internal ids the linkage.
+    masses = np.concatenate((sample_weights, linkage[:, 3].astype(np.float32)))
+    splits = np.minimum(
+        masses[linkage[:, 0].astype(np.intp)], masses[linkage[:, 1].astype(np.intp)]
+    )
+    splits = splits[splits >= 2]  # Same minimum as the row-count search.
+    if not len(splits):
+        return 2, 2, 1, 1
+    if target == 1:
+        return masses[-1], masses[-1], 1, 1
+
+    # The (target - 1)th largest split gives at least target leaves. Tied
+    # masses can skip over the desired count, so consider the next cut too.
+    rank = max(0, len(splits) + 1 - target)
+    splits.partition(rank)
+    lower = splits[rank]
+    lower_count = 1 + np.count_nonzero(splits >= lower)
+    larger = splits[splits > lower]
+    upper = larger.min() if len(larger) else masses[-1]
+    return lower, upper, lower_count, len(larger) + 1
+
+
+def _binary_search_for_n_clusters(
+    uncondensed_tree,
+    approx_n_clusters,
+    n_samples,
+    sample_weights=None,
+    *,
+    return_size=False,
+):
     # Only the histogram and array passes need JIT compilation. Dispatch
     # them just as in the default fit so both paths share the same kernels.
     approx_n_clusters = int(approx_n_clusters)
     lower = 2
     upper = n_samples // 2
-    if upper < lower:
+    if sample_weights is not None:
+        lower, upper, lower_count, upper_count = _mass_search_bounds(
+            uncondensed_tree, sample_weights, approx_n_clusters
+        )
+    elif upper < lower:
         # Size one has different singleton handling.
         lower_tree = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
         upper_tree = condense_tree(uncondensed_tree, upper, lambda_method="hdbscan")
@@ -110,23 +146,33 @@ def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples
         lower_count = int(counts[lower])
         upper_count = int(counts[upper])
 
-    # Keep the original tie break: more non-noise points wins, then the
+    def assigned_mass(labels):
+        if sample_weights is None:
+            return np.count_nonzero(labels >= 0)
+        return np.sum(sample_weights[labels >= 0], dtype=np.float64)
+
+    # Omit the default argument to reuse the unweighted Numba signature.
+    kwargs = {} if sample_weights is None else {"sample_weights": sample_weights}
+    # Keep the original tie break: more non-noise mass wins, then the
     # larger size. Only the final one or two candidates need point labels.
     lower_error = abs(lower_count - approx_n_clusters)
     upper_error = abs(upper_count - approx_n_clusters)
     size = lower if lower_error < upper_error else upper
-    tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan")
+    tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan", **kwargs)
     leaves = extract_leaves(tree)
     labels = get_cluster_label_vector(tree, leaves, 0.0, n_samples)
     if lower_error == upper_error and lower != upper:
-        other = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
+        other = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan", **kwargs)
         other_leaves = extract_leaves(other)
         other_labels = get_cluster_label_vector(other, other_leaves, 0.0, n_samples)
-        if np.count_nonzero(other_labels >= 0) > np.count_nonzero(labels >= 0):
+        if assigned_mass(other_labels) > assigned_mass(labels):
+            size = lower
             tree, leaves, labels = other, other_leaves, other_labels
     strengths = get_point_membership_strength_vector(
         tree, leaves, labels, cluster_deaths(tree)
     )
+    if return_size:
+        return leaves, labels, strengths, size
     return leaves, labels, strengths
 
 
@@ -139,6 +185,12 @@ def binary_search_for_n_clusters(
     sample_weights=None,
     reproducible=False,
 ):
+    if sample_weights is not None:
+        from .hdbscan import _check_sample_weight
+
+        sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
+        if np.all(sample_weights == 1):
+            sample_weights = None
     numba_tree = build_kdtree(data.astype(np.float32))
     edges, _, _ = parallel_boruvka(
         numba_tree,
@@ -151,13 +203,12 @@ def binary_search_for_n_clusters(
         ),
         reproducible=reproducible,
     )
-    sorted_mst = sort_mst_edges(edges)
-    uncondensed_tree = mst_to_linkage_tree(sorted_mst)
+    uncondensed_tree = _linkage(edges, sample_weights)
 
     n_samples = data.shape[0]
 
     leaves, clusters, strengths = _binary_search_for_n_clusters(
-        uncondensed_tree, approx_n_clusters, n_samples
+        uncondensed_tree, approx_n_clusters, n_samples, sample_weights
     )
     return clusters, strengths
 
@@ -419,26 +470,32 @@ def build_cluster_layers(
         )
         return (*result, 0) if return_best_layer else result
 
-    if base_n_clusters is not None:
-        # The count histogram requires a linkage in row counts.
-        sample_weights = None
-    elif sample_weights is not None:
+    if sample_weights is not None:
         sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
     _normalize_edge_distances(edges, core_distances, sample_weights, min_samples)
+    if (
+        base_n_clusters is not None
+        and sample_weights is not None
+        and np.all(sample_weights == 1)
+    ):
+        # Preserve the unweighted search bounds and tie breaks.
+        sample_weights = None
     uncondensed_tree = _linkage(edges, sample_weights)
     if verbose:
         print("MST to linkage tree complete.")
         print("Finding optimal resolution layers ...")
     layer_deaths = None
     if base_n_clusters is not None:
-        leaves, clusters, strengths = _binary_search_for_n_clusters(
-            uncondensed_tree, base_n_clusters, n_samples=n_samples
+        leaves, clusters, strengths, cut = _binary_search_for_n_clusters(
+            uncondensed_tree, base_n_clusters, n_samples, sample_weights, return_size=True
         )
-        cluster_sizes = np.bincount(clusters[clusters >= 0])
-        if len(cluster_sizes) > 0:
-            min_cluster_size = max(1, np.min(cluster_sizes))
+        if sample_weights is None:
+            cluster_sizes = np.bincount(clusters[clusters >= 0])
+            if len(cluster_sizes) > 0:
+                min_cluster_size = max(1, np.min(cluster_sizes))
         else:
-            min_cluster_size = base_min_cluster_size
+            # Re-summing fractional weights in label order can change the cut.
+            min_cluster_size = cut
 
     kwargs = {} if sample_weights is None else {"sample_weights": sample_weights}
     condensed_tree = condense_tree(
