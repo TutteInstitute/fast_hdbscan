@@ -23,7 +23,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.21",
-    "numba>=0.56",
+    "numba>=0.63",
     "scikit-learn>=1.6",
 ]
 

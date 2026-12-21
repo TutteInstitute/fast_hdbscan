@@ -303,7 +303,7 @@ Installation
 ------------
 fast_hdbscan requires:
 
- * numba
+ * numba >= 0.63
  * numpy
  * scikit-learn
 
