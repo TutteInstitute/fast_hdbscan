@@ -785,9 +785,17 @@ class SingleLinkageTree(object):
 
 
 class MinimumSpanningTree(object):
-    def __init__(self, mst, data):
+    def __init__(self, mst, data, row_indices=None):
         self._mst = mst
         self._data = data
+        # Edges index the fitted subset. Public ids index the original data.
+        self._row_indices = row_indices
+
+    def _endpoints(self):
+        endpoints = self._mst[:, :2].astype(np.intp)
+        if self._row_indices is not None:
+            endpoints = self._row_indices[endpoints]
+        return endpoints
 
     def plot(self, axis=None, node_size=40, node_color='k',
              node_alpha=0.8, edge_alpha=0.5, edge_cmap='viridis_r',
@@ -841,20 +849,40 @@ class MinimumSpanningTree(object):
         except ImportError:
             raise ImportError('You must install the matplotlib library to plot the minimum spanning tree.')
 
-        if self._data.shape[0] > 32767:
+        rows = self._row_indices
+        n_points = len(self._data) if rows is None else len(rows)
+        if n_points > 32767:
             warn('Too many data points for safe rendering of an minimal spanning tree!')
             return None
 
         if axis is None:
             axis = plt.gca()
 
-        if self._data.shape[1] > 2:
-            projection = _project_to_2d(self._data)
-        else:
-            projection = self._data.copy()
+        data = self._data
+        if rows is not None:
+            if np.ndim(node_color) and len(node_color) == len(data):
+                node_color = np.asarray(node_color)[rows]
+            if np.ndim(node_size) and len(node_size) == len(data):
+                node_size = np.asarray(node_size)[rows]
+            data = data[rows]
 
-        if vary_line_width:
-            line_width = edge_linewidth * (np.log(self._mst.T[2].max() / self._mst.T[2]) + 1.0)
+        if data.shape[1] == 1:
+            projection = np.column_stack((data, np.zeros(n_points)))
+        elif data.shape[1] > 2 and 1 < n_points <= 30:
+            # Filtering can leave too few points for the default t-SNE perplexity.
+            from sklearn.decomposition import PCA
+            projection = PCA(n_components=2).fit_transform(data)
+        elif data.shape[1] > 2 and n_points > 1:
+            projection = _project_to_2d(data)
+        else:
+            projection = data[:, :2]
+
+        if vary_line_width and len(self._mst):
+            weights = self._mst[:, 2]
+            valid = np.isfinite(weights) & (weights > 0)
+            line_width = np.full(len(weights), edge_linewidth, dtype=float)
+            if valid.any():
+                line_width[valid] *= np.log(weights[valid].max() / weights[valid]) + 1.0
         else:
             line_width = edge_linewidth
 
@@ -877,7 +905,10 @@ class MinimumSpanningTree(object):
     def to_numpy(self):
         """Return a numpy array of weighted edges in the minimum spanning tree
         """
-        return self._mst.copy()
+        edges = self._mst.copy()
+        if self._row_indices is not None:
+            edges[:, :2] = self._endpoints()
+        return edges
 
     def to_pandas(self):
         """Return a Pandas dataframe of the minimum spanning tree.
@@ -892,8 +923,9 @@ class MinimumSpanningTree(object):
         except ImportError:
             raise ImportError('You must have pandas installed to export pandas DataFrames')
 
-        result = DataFrame({'from': self._mst.T[0].astype(int),
-                            'to': self._mst.T[1].astype(int),
+        endpoints = self._endpoints()
+        result = DataFrame({'from': endpoints[:, 0],
+                            'to': endpoints[:, 1],
                             'distance': self._mst.T[2]})
         return result
 
@@ -906,16 +938,18 @@ class MinimumSpanningTree(object):
         associated point.
         """
         try:
-            from networkx import Graph, set_node_attributes
+            from networkx import Graph
         except ImportError:
             raise ImportError('You must have networkx installed to export networkx graphs')
 
         result = Graph()
-        for row in self._mst:
-            result.add_edge(row[0], row[1], weight=row[2])
-
-        data_dict = {index: tuple(row) for index, row in enumerate(self._data)}
-        set_node_attributes(result, data_dict, 'data')
+        rows = self._row_indices
+        if rows is None:
+            rows = range(len(self._data))
+        for row in rows:
+            result.add_node(row, data=tuple(self._data[row]))
+        for (left, right), weight in zip(self._endpoints(), self._mst[:, 2]):
+            result.add_edge(left, right, weight=weight)
 
         return result
 

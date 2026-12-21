@@ -315,12 +315,22 @@ def build_cluster_layers(
     knn_k=None,
     cannot_link=None,
     validate_cannot_link=True,
+    cannot_link_groups=None,
     metric_kwds=None,
     verbose=False,
 ):
     from .hdbscan import compute_minimum_spanning_tree
 
     n_samples = data.shape[0]
+    if n_samples == 1:
+        # A singleton has no edges to condense, even with a target layer size.
+        return (
+            [np.array([-1], dtype=np.intp)],
+            [np.zeros(1, dtype=np.float32)],
+            [0.0],
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
     min_cluster_size = base_min_cluster_size
     cluster_layers = []
     membership_strength_layers = []
@@ -338,6 +348,7 @@ def build_cluster_layers(
         knn_k=knn_k,
         cannot_link=cannot_link,
         validate_cannot_link=validate_cannot_link,
+        cannot_link_groups=cannot_link_groups,
         metric_kwds=metric_kwds,
     )
     finite_core = core_distances[np.isfinite(core_distances)]
