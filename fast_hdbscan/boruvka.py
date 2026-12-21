@@ -25,12 +25,14 @@ from .numba_kdtree import (
     _PRUNED_QUERY,
     _blocked_self_query,
     rdist,
+    _deheap_sort_row,
     _descend,
     _leaf_at,
     _left_child,
     _parent,
     _packed_self_query,
     _query_point,
+    _SORTED_QUERY_WIDTH,
     _STACK_SIZE,
 )
 from .variables import NUMBA_CACHE
@@ -679,41 +681,68 @@ def _merge(disjoint_set, components, targets, lower, best, edges, count):
 
 
 @numba.njit(cache=NUMBA_CACHE)
-def _retry_weighted_core(data, retry_tree, i, k, sample_weights, threshold):
-    # The width bound counts positive weights. Zero-weight points can fill
-    # the entire prefix, so search again without them for this core only.
-    distances = np.full(min(k, len(sample_weights)), np.inf, np.float32)
-    ids = np.full(len(distances), -1, np.int32)
-    _query_point(
-        retry_tree,
-        data[i],
-        distances,
-        ids,
-        np.empty(_STACK_SIZE, np.int32),
-        np.empty(_STACK_SIZE, np.float32),
-    )
-    # Wide queries return a heap.
-    total = 0.0
-    for pos in np.argsort(distances):
-        if ids[pos] < 0:
-            break
-        total += sample_weights[ids[pos]]
-        if total >= threshold:
-            return distances[pos]
-    # As with a full-width query, clamp an unreachable rank to the last point.
+def _weighted_query_width(weights, min_samples):
+    # Include self and leave room for one extra neighbor. A small positive
+    # weight must not force every point to store a full row of neighbors.
+    smallest = np.inf
+    mass = 0.0
+    for w in weights:
+        if not np.isfinite(w) or w < 0:
+            raise ValueError("Sample weights must be finite and non-negative.")
+        if w > 0:
+            smallest = min(smallest, w)
+            mass += min(1.0, w)
+    if smallest == np.inf:
+        raise ValueError("Sample weights must contain at least one positive value.")
+    threshold = min_samples + 1
+    if smallest >= 1.0:
+        return min(len(weights), int(np.ceil(threshold / smallest)) + 1)
+    # Estimate typical weight without letting heavy outliers hide light
+    # neighborhoods. Cap the estimate before converting to an integer.
+    typical = max(smallest, mass / len(weights))
+    cap = max(threshold, _SELF_QUERY_WIDTH - 1)
+    return min(len(weights), round(min(cap, threshold / typical)) + 1)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _farthest_rdist(data, i):
+    # An unreachable rank uses the farthest original point, even at zero weight.
     farthest = np.float32(0)
     for j in range(len(data)):
         farthest = max(farthest, rdist(data[i], data[j]))
     return farthest
 
 
+@numba.njit(cache=NUMBA_CACHE)
+def _retry_weighted_core(data, tree, i, k, weights, threshold):
+    # Only the core distance survives the retry. Do not resize the shared
+    # neighbor graph or retain wider rows in the fitted estimator.
+    stack = np.empty(_STACK_SIZE, np.int32)
+    bounds = np.empty(_STACK_SIZE, np.float32)
+    width = min(k, len(weights))
+    while True:
+        distances = np.full(width, np.inf, np.float32)
+        ids = np.full(width, -1, np.int32)
+        _query_point(tree, data[i], distances, ids, stack, bounds)
+        if width > _SORTED_QUERY_WIDTH:
+            _deheap_sort_row(distances, ids)
+        total = 0.0
+        for j in range(width):
+            if ids[j] < 0:
+                break
+            total += weights[ids[j]]
+            if total >= threshold:
+                return distances[j]
+        if width == len(weights):
+            return _farthest_rdist(data, i)
+        width = min(2 * width, len(weights))
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
-def _retry_weighted_cores(data, retry_tree, weights, cores, k, threshold):
-    for i in numba.prange(len(cores)):
-        if cores[i] < 0:
-            cores[i] = _retry_weighted_core(
-                data, retry_tree, i, k, weights, threshold
-            )
+def _retry_weighted_cores(data, tree, weights, cores, pending, k, threshold):
+    for pos in numba.prange(len(pending)):
+        i = pending[pos]
+        cores[i] = _retry_weighted_core(data, tree, i, k, weights, threshold)
 
 
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
@@ -737,17 +766,35 @@ def sample_weight_core_distance(
         else:
             core_distances[i] = distances[i, j - 1]
 
-    if tree is not None and np.any(core_distances < 0):
-        positive = sample_weights > 0
-        retry_weights = sample_weights[positive]
-        dim = tree.data.shape[1]
-        retry_tree = _build_kdtree(
-            tree.data[positive], 10 if dim <= 3 else 20 if dim <= 5 else 40
-        )
-        _retry_weighted_cores(
-            tree.data, retry_tree, retry_weights, core_distances,
-            neighbors.shape[1], min_samples + 1,
-        )
+    if tree is not None:
+        pending = np.flatnonzero(core_distances < 0)
+        if len(pending):
+            k = neighbors.shape[1]
+            # Skip sorting every row when even the full data cannot suffice.
+            # Near the threshold, let each distance-ordered sum decide.
+            total = np.sum(sample_weights, dtype=np.float64)
+            margin = 2 * len(sample_weights) * np.finfo(np.float64).eps
+            if total * (1.0 + margin) < min_samples + 1:
+                for pos in numba.prange(len(pending)):
+                    i = pending[pos]
+                    core_distances[i] = _farthest_rdist(tree.data, i)
+            elif np.any(sample_weights == 0):
+                # Zero-weight rows can fill a whole neighborhood. All retries
+                # share a single tree built from the positive subset.
+                positive = sample_weights > 0
+                dim = tree.data.shape[1]
+                retry_tree = _build_kdtree(
+                    tree.data[positive], 10 if dim <= 3 else 20 if dim <= 5 else 40
+                )
+                _retry_weighted_cores(
+                    tree.data, retry_tree, sample_weights[positive], core_distances,
+                    pending, k, min_samples + 1,
+                )
+            else:
+                _retry_weighted_cores(
+                    tree.data, tree, sample_weights, core_distances,
+                    pending, 2 * k, min_samples + 1,
+                )
 
     return core_distances
 
@@ -823,8 +870,9 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     weighted = sample_weights.shape[0] > 1
     euclidean = not weighted and min_samples <= 1
     if weighted:
-        min_weight = sample_weights[sample_weights > 0.0].min()
-        k = min(n, int(np.ceil((min_samples + 1) / min_weight)) + 1)
+        if len(sample_weights) != n:
+            raise ValueError("Expected one sample weight per point.")
+        k = _weighted_query_width(sample_weights, min_samples)
     else:
         k = min(n, _query_width(max(min_samples, 1), tree.data.shape[1]))
 

@@ -45,8 +45,8 @@ def _check_exact(x, k, weights=None, algorithm="boruvka"):
     dists = cdist(x.astype(np.float32), x.astype(np.float32))
     if weights is not None:
         order = np.argsort(dists, axis=1)
-        cumulative = np.cumsum(weights[order], axis=1)
-        reached = np.argmax(cumulative >= k + 1, axis=1)
+        cumulative = np.cumsum(weights[order], axis=1, dtype=np.float64)
+        reached = np.minimum(np.sum(cumulative < k + 1, axis=1), n - 1)
         expected = dists[np.arange(n), order[np.arange(n), reached]]
     else:
         assert neighbors.shape == (n, k)
@@ -74,6 +74,7 @@ def _check_exact(x, k, weights=None, algorithm="boruvka"):
     np.testing.assert_allclose(
         _minimax_paths(tree), _minimax_paths(complete), rtol=1e-5
     )
+    return neighbors
 
 
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
@@ -112,6 +113,58 @@ def test_weighted_core_and_edges(k, algorithm):
     x[::3] = x[0]
     weights = rng.choice([0.5, 1, 2, 13], size=len(x)).astype(np.float32)
     _check_exact(x, k, weights, algorithm)
+
+
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui", "auto"])
+def test_one_tiny_weight_keeps_unit_weight_neighbor_width(algorithm):
+    x = np.random.default_rng(17).normal(size=(143, 2))
+    weights = np.ones(len(x), dtype=np.float32)
+    weights[0] = 0.001
+    neighbors = _check_exact(x, 5, weights, algorithm)
+    assert neighbors.shape == (len(x), 6)
+
+
+@pytest.mark.parametrize("weight,width", [(2, 3), (1, 6), (0.5, 12), (1 / 16, 64)])
+def test_uniform_weight_neighbor_width(weight, width):
+    # The first three cases fit the exact rank in the initial query. The
+    # last needs 96 points including self but stores just 64 neighbors.
+    x = np.random.default_rng(31).normal(size=(149, 2))
+    weights = np.full(len(x), weight, dtype=np.float32)
+    neighbors = _check_exact(x, 5, weights)
+    assert neighbors.shape[1] == width
+
+
+@pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
+@pytest.mark.parametrize("zeros", [False, True])
+def test_fractional_weight_retries_past_heap_boundary(algorithm, zeros):
+    # The near cloud cannot supply six units even in its entirety. Some
+    # rows need over 80 neighbors, others finish in the initial query.
+    x = np.random.default_rng(16).normal(size=(179, 3))
+    x[80:] += 100
+    x[1:6] = x[0]
+    weights = np.ones(len(x), dtype=np.float32)
+    weights[:80] = 1 / 16
+    if zeros:
+        weights[::11] = 0
+    neighbors = _check_exact(x, 5, weights, algorithm)
+    assert neighbors.shape[1] < 32
+
+
+def test_tiny_weights_with_unreachable_rank():
+    x = np.arange(91, dtype=np.float32)[:, None]
+    weights = np.full(len(x), 0.001, dtype=np.float32)
+    weights[-1] = 0  # The farthest original point must still count.
+    neighbors = _check_exact(x, 5, weights)
+    assert neighbors.shape[1] < len(x) - 1
+
+
+@pytest.mark.parametrize("bad_weight", [-1.0, np.inf, np.nan])
+def test_invalid_weights_raise_before_query(bad_weight):
+    x = np.arange(16, dtype=np.float32)[:, None]
+    weights = np.ones(len(x), dtype=np.float32)
+    weights[0] = bad_weight
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        compute_minimum_spanning_tree(x, min_samples=5, sample_weights=weights)
 
 
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])

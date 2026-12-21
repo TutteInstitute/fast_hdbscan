@@ -661,22 +661,25 @@ def siftdown(heap1, heap2, elt):
             elt = swap
 
 
+@numba.njit(inline="always")
+def _deheap_sort_row(distances, indices):
+    for j in range(len(indices) - 1, 0, -1):
+        indices[0], indices[j] = indices[j], indices[0]
+        distances[0], distances[j] = distances[j], distances[0]
+        siftdown(distances[:j], indices[:j], 0)
+
+
 @numba.njit(parallel=True, cache=NUMBA_CACHE)
 def deheap_sort(distances, indices):
     for i in numba.prange(indices.shape[0]):
-        # starting from the end of the array and moving back
-        for j in range(indices.shape[1] - 1, 0, -1):
-            indices[i, 0], indices[i, j] = indices[i, j], indices[i, 0]
-            distances[i, 0], distances[i, j] = distances[i, j], distances[i, 0]
-
-            siftdown(distances[i, :j], indices[i, :j], 0)
-
+        _deheap_sort_row(distances[i], indices[i])
     return distances, indices
 
 
 # Depth-first search needs at most one pending sibling per level. The
 # adaptive builder also enforces this limit on unbalanced paths.
 _STACK_SIZE = 32
+_SORTED_QUERY_WIDTH = 32
 
 # Self queries use sorted insertion through 64 neighbors plus the point
 # itself. Wider requests retain the general heap-based query.
@@ -990,7 +993,7 @@ def _query_point_impl(
 ):
     # Sorted insertion keeps small neighbor lists in order. Larger k
     # needs logarithmic updates to avoid quadratic work per query.
-    small = packed is not None or len(distances) <= 32
+    small = packed is not None or len(distances) <= _SORTED_QUERY_WIDTH
     worst = len(distances) - 1 if small else 0
     if width is not None:
         # The SIMD list is padded. Only its requested prefix sets the radius.
@@ -1160,7 +1163,7 @@ def parallel_tree_query(tree, data, k=10, output_rdist=False):
 
     if not output_rdist:
         distances = np.sqrt(distances)
-    if k > 32:
+    if k > _SORTED_QUERY_WIDTH:
         return deheap_sort(distances, indices)
     return distances, indices
 
