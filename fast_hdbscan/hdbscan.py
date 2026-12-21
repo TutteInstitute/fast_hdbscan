@@ -1217,6 +1217,7 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
             return CondensedTree(
                 self._condensed_tree,
                 self.labels_,
+                selected_clusters=getattr(self, "_selected_clusters", None),
             )
         else:
             raise AttributeError(
