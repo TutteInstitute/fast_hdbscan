@@ -512,6 +512,19 @@ def _build_mrd_edges_knn(knn_indices, knn_dists, core_distances):
 # Public entry points
 # ---------------------------------------------------------------------------
 
+def _check_cannot_link_shape(cannot_link, n):
+    import scipy.sparse
+
+    if not scipy.sparse.issparse(cannot_link):
+        raise ValueError("cannot_link must be a scipy sparse matrix.")
+
+    if cannot_link.shape != (n, n):
+        raise ValueError(
+            f"cannot_link shape {cannot_link.shape} does not match "
+            f"data size ({n}, {n})."
+        )
+
+
 def _validate_cannot_link(cannot_link, n, validate=True):
     """
     Validate and normalize a cannot-link constraint matrix.
@@ -546,15 +559,7 @@ def _validate_cannot_link(cannot_link, n, validate=True):
             return np.empty(0, dtype=np.int32), np.zeros(n + 1, dtype=np.int32)
         return cl_csr.indices.astype(np.int32), cl_csr.indptr.astype(np.int32)
 
-    if not scipy.sparse.issparse(cannot_link):
-        raise ValueError("cannot_link must be a scipy sparse matrix.")
-
-    if cannot_link.shape != (n, n):
-        raise ValueError(
-            f"cannot_link shape {cannot_link.shape} does not match "
-            f"data size ({n}, {n})."
-        )
-
+    _check_cannot_link_shape(cannot_link, n)
     cl_csr = scipy.sparse.csr_matrix(cannot_link)
 
     if cl_csr.nnz == 0:

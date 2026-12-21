@@ -344,6 +344,7 @@ def build_cluster_layers(
     knn_k=None,
     cannot_link=None,
     validate_cannot_link=True,
+    cannot_link_groups=None,
     metric_kwds=None,
     verbose=False,
     return_best_layer=False,
@@ -354,6 +355,16 @@ def build_cluster_layers(
         raise ValueError("persistence_measure must be 'size' or 'weighted'.")
 
     n_samples = data.shape[0]
+    if n_samples == 1:
+        # A singleton has no edges to condense, even with a target layer size.
+        result = (
+            [np.array([-1], dtype=np.intp)],
+            [np.zeros(1, dtype=np.float32)],
+            [0.0],
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
+        return (*result, 0) if return_best_layer else result
     min_cluster_size = base_min_cluster_size
 
     if verbose:
@@ -368,18 +379,9 @@ def build_cluster_layers(
         knn_k=knn_k,
         cannot_link=cannot_link,
         validate_cannot_link=validate_cannot_link,
+        cannot_link_groups=cannot_link_groups,
         metric_kwds=metric_kwds,
     )
-    if n_samples == 1:
-        # There are no edges, so even the base condensed tree is empty.
-        result = (
-            [np.array([-1], dtype=np.intp)],
-            [np.zeros(1, dtype=np.float32)],
-            [0.0],
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.float32),
-        )
-        return (*result, 0) if return_best_layer else result
 
     finite_core = core_distances[np.isfinite(core_distances)]
     if len(finite_core) > 0:

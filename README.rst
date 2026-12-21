@@ -58,6 +58,27 @@ Euclidean data (e.g. the output of UMAP), you can use this library as a straight
     clusterer = fast_hdbscan.HDBSCAN(min_cluster_size=10)
     cluster_labels = clusterer.fit_predict(data)
 
+Missing rows and cannot-link constraints
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``HDBSCAN`` and ``PLSCAN`` exclude dense rows containing NaN or infinity before
+clustering. They restore those rows with label ``-1`` and zero membership
+strength in every layer. One finite row gives all noise. With no finite
+rows the estimators raise ``ValueError``. Precomputed graphs still require
+finite, non-negative stored edge weights.
+
+Pass sample weights, constraints and any HDBSCAN supervision labels in the
+original row order. For dense fits, HDBSCAN treats non-finite labels as
+unlabelled. The endpoints exported by ``HDBSCAN.minimum_spanning_tree_`` use
+the original indices. Excluded rows have no edges.
+
+With ``algorithm="kruskal"``, both ``HDBSCAN`` and ``PLSCAN`` accept either
+a square sparse ``cannot_link`` matrix or one ``cannot_link_groups`` value per
+input row. A nonzero matrix entry forbids a pair of rows from sharing a
+cluster. Rows sharing a non-negative group ID must also remain separate.
+Use ``-1`` for unconstrained rows. Constraints involving excluded rows have
+no effect on the remaining points.
+
 Automatic MST selection
 ~~~~~~~~~~~~~~~~~~~~~~~
 
