@@ -55,6 +55,8 @@ def test_missing_data():
     assert model.probabilities_[5] == 0
     clean_indices = list(range(1, 5)) + list(range(6, 200))
     clean_model = HDBSCAN().fit(X_missing_data[clean_indices])
+    assert model._condensed_tree.dtype == clean_model._condensed_tree.dtype
+    np.testing.assert_array_equal(model._condensed_tree["child_size"][:2], [1, 1])
     assert np.allclose(clean_model.labels_, model.labels_[clean_indices])
 
 

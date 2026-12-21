@@ -219,17 +219,9 @@ def remap_condensed_tree(tree, internal_to_raw, outliers):
     for outlier in outliers:
         outlier_list.append((root, outlier, 0, 1))
 
-    outlier_tree = np.array(
-        outlier_list,
-        dtype=[
-            ("parent", np.intp),
-            ("child", np.intp),
-            ("lambda_val", float),
-            ("child_size", np.intp),
-        ],
-    )
-    tree = np.append(outlier_tree, tree)
-    return tree
+    # NumPy 1.22 cannot promote different structured child_size dtypes.
+    outlier_tree = np.array(outlier_list, dtype=tree.dtype)
+    return np.concatenate((outlier_tree, tree))
 
 
 def remap_single_linkage_tree(tree, internal_to_raw, outliers):

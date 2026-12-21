@@ -105,6 +105,23 @@ def test_auto_exact_mutual_reachability(dim, n, k):
     _check_exact(x, k, weights, algorithm="auto")
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("k", [15, 16, 64, 65])
+def test_neighbor_dispatch_boundaries(dim, k):
+    # Query widths include self. Cross the padded short-list and heap
+    # boundaries with enough coincident rows to displace self on ties.
+    x = np.random.default_rng(15).integers(0, 12, size=(96, dim))
+    x[:70] = x[0]
+    _check_exact(x, np.int32(k))
+
+
+def test_weighted_query_uses_actual_width():
+    # The same min_samples needs either side of the 16-slot boundary.
+    x = np.random.default_rng(16).normal(size=(96, 2))
+    for weight in (0.5, 0.25, 1.0):
+        _check_exact(x, 5, np.full(len(x), weight, dtype=np.float32))
+
+
 @pytest.mark.parametrize("algorithm", ["boruvka", "boruvka_sesqui"])
 @pytest.mark.parametrize("k", [1, 7, 30])
 def test_weighted_core_and_edges(k, algorithm):
