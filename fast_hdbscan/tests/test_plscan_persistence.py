@@ -10,6 +10,7 @@ from sklearn.metrics import adjusted_rand_score
 from fast_hdbscan import PLSCAN
 from fast_hdbscan.cluster_trees import CondensedTree, condense_tree
 from fast_hdbscan.layer_clusters import (
+    _sum_persistence,
     compute_total_persistence,
     find_peaks,
     min_cluster_size_barcode,
@@ -47,7 +48,7 @@ def test_barcode_scores_each_active_interval_once(weighted):
 
 
 @pytest.mark.parametrize("weighted", [False, True])
-def test_event_sweep_matches_direct_sum(weighted):
+def test_persistence_matches_direct_sum(weighted):
     rng = np.random.default_rng(37)
     for n in (1, 2, 15, 1000):
         births = rng.integers(0, 35, n).astype(np.float32) / 2
@@ -63,6 +64,28 @@ def test_event_sweep_matches_direct_sum(weighted):
             for size in sizes
         ]
         np.testing.assert_allclose(scores, expected, atol=1e-10)
+
+
+def test_weighted_persistence_keeps_small_scores_after_large_split():
+    i = np.arange(40)
+    data = (i + i // 10 + 2 * (i // 20))[:, None]
+    model = PLSCAN(
+        min_samples=1, base_min_cluster_size=6, persistence_measure="weighted"
+    ).fit(data)
+    np.testing.assert_allclose(
+        model.total_persistence_,
+        [16 * np.exp(-np.exp(2)), 20 * np.exp(-np.exp(4)), 0],
+        rtol=5e-6,
+    )
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.5])
+def test_persistence_on_partial_cut_grid(weight):
+    births = np.array([0, 1, 2])
+    deaths = np.array([0, 2, 4])
+    for cuts in (np.array([1, 2]), np.array([], dtype=int)):
+        scores = _sum_persistence(births, deaths, np.full(3, weight), cuts)
+        np.testing.assert_array_equal(scores, weight * cuts)
 
 
 @pytest.mark.parametrize(
