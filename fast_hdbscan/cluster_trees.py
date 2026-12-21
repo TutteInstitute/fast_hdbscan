@@ -93,9 +93,13 @@ def hdbscan_lambda_value(distance):
         return np.inf
 
 
-@numba.njit(inline="always", fastmath=True)
+@numba.njit(inline="always")
 def plscan_lambda_value(distance):
-    return np.exp(-distance)
+    # Zero identifies infinite bridges in the float32 condensed tree.
+    # A very distant but finite split must remain distinguishable from one.
+    if np.isinf(distance):
+        return 0.0
+    return max(np.exp(-distance), np.nextafter(np.float32(0), np.float32(1)))
 
 
 @numba.njit(inline="always")
@@ -129,7 +133,9 @@ def _emit_branch(tree, idx, parent, branch, value, weights, hierarchy, queue, st
     return idx
 
 
-@numba.njit(fastmath=True, cache=NUMBA_CACHE)
+# Infinite distances carry component boundaries. Fast-math can optimize
+# away the infinity check when inlining plscan_lambda_value.
+@numba.njit(cache=NUMBA_CACHE)
 def condense_tree(
     hierarchy,
     min_cluster_size=10,

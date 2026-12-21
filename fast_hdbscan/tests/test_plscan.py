@@ -170,9 +170,7 @@ def test_plscan_single_layer():
     model = PLSCAN(max_layers=1).fit(X)
     assert len(model.cluster_layers_) == 1
     assert_array_equal(model.labels_, model.cluster_layers_[0])
-    # Note: membership_strengths_ is only set when there are multiple layers
-    # For single layer, can access via membership_strength_layers_[0]
-    assert hasattr(model, "membership_strength_layers_")
+    assert_array_equal(model.membership_strengths_, model.membership_strength_layers_[0])
     assert len(model.membership_strength_layers_) == 1
 
 
@@ -236,8 +234,9 @@ def test_compute_total_persistence_weights_lifetime(weight):
 
     sizes, persistence = compute_total_persistence(births, deaths, lambda_deaths)
 
-    assert_array_equal(sizes, [0, 10, 15, 20])
-    assert_array_almost_equal(persistence, [0.0, 10 * weight, 10 * weight + 5, 5.0])
+    # Ignore the sentinel root and include the final death-only threshold.
+    assert_array_equal(sizes, [10, 15, 20, 25])
+    assert_array_almost_equal(persistence, [10 * weight, 10 * weight + 5, 5.0, 0.0])
 
 
 def test_plscan_tree_structure_validity():

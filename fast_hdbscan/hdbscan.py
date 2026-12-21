@@ -1372,8 +1372,15 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         density estimate.
 
     max_layers : int, default=10
-        Maximum number of cluster resolution layers to return (including the
-        base layer).
+        Maximum number of layers to return. A single slot returns the most
+        persistent cut. With more slots the base layer is also retained.
+
+    persistence_measure : {"size", "weighted"}, default="size"
+        How to score a cut through the hierarchy. ``"size"`` sums the lifetimes
+        of its active clusters in minimum-cluster-size units. ``"weighted"``
+        multiplies each lifetime by its split weight before summing, as in
+        the earlier density-weighted scoring rule. This choice is independent
+        of the ``sample_weight`` argument to fit.
 
     base_min_cluster_size : int, default=5
         The minimum cluster size used when constructing the initial condensed
@@ -1453,9 +1460,12 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         Persistence score for each layer.  The layer with the highest score
         is used as the primary labelling.
 
+    best_layer_index_ : int
+        Index of the selected layer in ``cluster_layers_``. Ties in the
+        persistence trace favor the smallest threshold.
+
     min_cluster_sizes_ : ndarray
-        The ``min_cluster_size`` values explored during the persistence
-        landscape analysis.
+        Sorted birth and death thresholds of the non-root clusters.
 
     total_persistence_ : ndarray
         Total persistence values across the ``min_cluster_size`` range.
@@ -1472,8 +1482,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
     >>> data, _ = make_blobs(1000, random_state=42)
     >>> clusterer = fast_hdbscan.PLSCAN()
     >>> labels = clusterer.fit_predict(data)
-    >>> len(clusterer.cluster_layers_)  # number of resolution layers found
-    3
+    >>> labels is clusterer.cluster_layers_[clusterer.best_layer_index_]
+    True
 
     References
     ----------
@@ -1486,6 +1496,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         *,
         min_samples: int = 5,
         max_layers: int = 10,
+        persistence_measure: str = "size",
         base_min_cluster_size: int = 5,
         base_n_clusters: Optional[int] = None,
         layer_similarity_threshold: float = 0.2,
@@ -1500,6 +1511,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
     ):
         self.min_samples = min_samples
         self.max_layers = max_layers
+        self.persistence_measure = persistence_measure
         self.base_min_cluster_size = base_min_cluster_size
         self.base_n_clusters = base_n_clusters
         self.layer_similarity_threshold = layer_similarity_threshold
@@ -1524,6 +1536,9 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             not np.issubdtype(type(self.max_layers), np.integer)
         ) or self.max_layers <= 0:
             raise ValueError("Max layers must be a positive integer!")
+
+        if self.persistence_measure not in ("size", "weighted"):
+            raise ValueError("persistence_measure must be 'size' or 'weighted'.")
 
         if (
             not np.issubdtype(type(self.base_min_cluster_size), np.integer)
@@ -1617,20 +1632,19 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             self.layer_persistence_scores_,
             self.min_cluster_sizes_,
             self.total_persistence_,
+            self.best_layer_index_,
         ) = build_cluster_layers(
             X,
+            return_best_layer=True,
             sample_weights=sample_weight,
             **kwargs,
         )
         self.cluster_tree_ = build_layer_cluster_tree(self.cluster_layers_)
 
-        if len(self.cluster_layers_) == 1:
-            self.labels_ = self.cluster_layers_[0]
-            self.membership_strengths_ = self.membership_strength_layers_[0]
-        else:
-            best_layer = np.argmax(self.layer_persistence_scores_)
-            self.labels_ = self.cluster_layers_[best_layer]
-            self.membership_strengths_ = self.membership_strength_layers_[best_layer]
+        self.labels_ = self.cluster_layers_[self.best_layer_index_]
+        self.membership_strengths_ = self.membership_strength_layers_[
+            self.best_layer_index_
+        ]
 
         return self.labels_
 
