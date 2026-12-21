@@ -1384,7 +1384,7 @@ class PLSCAN(ClusterMixin, BaseEstimator):
 
     base_min_cluster_size : int, default=5
         The minimum cluster size used when constructing the initial condensed
-        tree.  Clusters smaller than this are treated as noise.
+        tree. With sample weights, size is the sum of weights in a cluster.
 
     base_n_clusters : int or None, default=None
         If set, the base layer is constructed by binary-searching for a
