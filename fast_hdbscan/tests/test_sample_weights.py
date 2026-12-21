@@ -128,6 +128,50 @@ def test_heavy_points_match_duplicated_rows(method):
     assert adjusted_rand_score(expanded, weighted) > 0.99
 
 
+@pytest.mark.parametrize("method", ["eom", "leaf"])
+@pytest.mark.parametrize("weights", [[5, 8], [6, 5, 9, 10]])
+def test_adjacent_heavy_points_each_form_a_cluster(weights, method):
+    # The bottom linkage joins two points with enough mass to split.
+    # A left-child shortcut used to drop one of them even for two rows.
+    x = np.array([[0.0], [7.0], [30.0], [39.0]])[: len(weights)]
+    params = dict(min_samples=3, min_cluster_size=5, cluster_selection_method=method)
+    weighted = HDBSCAN(**params).fit(x, sample_weight=weights)
+    expanded = HDBSCAN(**params).fit(np.repeat(x, weights, axis=0))
+    np.testing.assert_array_equal(np.sort(weighted.labels_), np.arange(len(x)))
+    assert adjusted_rand_score(
+        expanded.labels_, np.repeat(weighted.labels_, weights)
+    ) == 1
+    np.testing.assert_array_equal(
+        np.repeat(weighted.probabilities_, weights), expanded.probabilities_
+    )
+
+
+@pytest.mark.parametrize("weights", [[4.5, 5.0], [5.0, 4.5], [5.5, 5.0], [1.0, 1.0]])
+def test_weighted_terminal_rows(weights):
+    from fast_hdbscan.cluster_trees import condense_tree, extract_leaves
+
+    weights = np.asarray(weights, dtype=np.float32)
+    size = 1 if max(weights) == 1 else 5
+    for left, right in [(0, 1), (1, 0)]:
+        linkage = np.array([[left, right, 2, weights.sum()]], dtype=np.float64)
+        for method, split, terminal in [
+            ("hdbscan", 0.5, np.inf),
+            ("plscan", np.exp(-2.0), 1.0),
+        ]:
+            tree = condense_tree(
+                linkage, size, sample_weights=weights, lambda_method=method
+            )
+            rows = np.flatnonzero(tree.child < 2)
+            rows = rows[np.argsort(tree.child[rows])]
+            np.testing.assert_array_equal(tree.child[rows], [0, 1])
+            np.testing.assert_array_equal(tree.child_size[rows], weights)
+            np.testing.assert_allclose(
+                tree.lambda_val[rows], np.where(weights >= size, terminal, split)
+            )
+            leaves = [3, 4] if min(weights) >= size else [2]
+            np.testing.assert_array_equal(extract_leaves(tree), leaves)
+
+
 def test_point_entries_carry_their_weight():
     from fast_hdbscan.cluster_trees import (
         condense_tree,
