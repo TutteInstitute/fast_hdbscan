@@ -287,7 +287,8 @@ size where it is active (``birth <= size < death``). For density weighting,
 use ``PLSCAN(persistence_measure="weighted")``. This multiplies the entire
 lifetime by the split weight ``exp(-1 / lambda_val)``. Version 0.3.4 applied
 that weight only to the birth term, so results can change in either mode.
-Both measures are independent of the ``sample_weight`` argument to ``fit``.
+When setting ``base_min_cluster_size``, both measures use ``sample_weight`` for
+core distances and their normalization, cluster sizes and lifetimes.
 
 ``min_cluster_sizes_`` and ``total_persistence_`` give the score at each
 birth or death threshold. PLSCAN selects the global maximum before filtering
