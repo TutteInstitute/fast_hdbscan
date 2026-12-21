@@ -46,6 +46,28 @@ def test_new_point_core_distance_follows_fit_convention():
     assert lambda_ == pytest.approx(1 / 2.0)
 
 
+@pytest.mark.parametrize(
+    "min_samples, expected_lambda", [(1, 1.0), (5, 1 / 5), (6, 1 / 6), (10, 0.0)]
+)
+def test_prediction_neighbor_rank_boundaries(min_samples, expected_lambda):
+    # A new point can use all six training points. Use finite training
+    # cores so that only the query's rank can cause an infinite distance.
+    distances = np.arange(1.0, 7.0)
+    indices = np.arange(6)[::-1].copy()
+    nearest, lambda_ = nearest_mutual_reachability_neighbor(
+        distances, indices, np.zeros(6), min_samples
+    )
+    assert nearest == indices[0]
+    assert lambda_ == pytest.approx(expected_lambda)
+
+
+def test_prediction_requires_a_training_neighbor():
+    with pytest.raises(ValueError, match="at least one training neighbor"):
+        nearest_mutual_reachability_neighbor(
+            np.empty(0), np.empty(0, dtype=np.intp), np.empty(0), 1
+        )
+
+
 def test_blob_centres_and_far_points(model):
     centre_labels, centre_probabilities = approximate_predict(model, centers)
     nearest_blob = [model.labels_[np.argmin(((blobs - c) ** 2).sum(axis=1))] for c in centers]
@@ -128,6 +150,60 @@ def test_no_clusters_predicts_noise():
         labels, probabilities = approximate_predict(lonely, centers)
     assert (labels == -1).all()
     assert (probabilities == 0).all()
+
+
+@pytest.mark.parametrize("allow_single_cluster", [False, True])
+@pytest.mark.parametrize("min_samples, filtered", [(10, False), (7, True)])
+def test_prediction_with_insufficient_training_points(
+    min_samples, filtered, allow_single_cluster
+):
+    points = np.arange(6.0)[:, None]
+    if filtered:
+        # The original input has enough rows, but only six enter the KD-tree.
+        points = np.vstack([points, [[np.nan], [np.inf]]])
+    clusterer = HDBSCAN(
+        min_cluster_size=2,
+        min_samples=min_samples,
+        allow_single_cluster=allow_single_cluster,
+        prediction_data=True,
+    ).fit(points)
+    queries = np.array([[0.0], [2.5], [10.0]])
+    # An exact training point and unseen points all have zero GLOSH scores
+    # when the entire condensed tree has zero lambda.
+    scores = approximate_predict_scores(clusterer, queries)
+    np.testing.assert_array_equal(scores, np.zeros(len(queries)))
+
+    with pytest.warns(UserWarning, match="noise"):
+        labels, probabilities, connecting = approximate_predict(
+            clusterer, queries, return_connecting_points=True
+        )
+    np.testing.assert_array_equal(labels, np.full(len(queries), -1))
+    np.testing.assert_array_equal(probabilities, np.zeros(len(queries)))
+    np.testing.assert_array_equal(connecting, np.full(len(queries), -1))
+
+
+def test_selected_cluster_respects_finite_training_count(monkeypatch):
+    # Fix the selected root and vary only the query rank. A fresh fit with
+    # an unavailable rank normally selects no clusters, masking this check.
+    points = np.random.RandomState(0).normal(size=(100, 2))
+    points = np.vstack([points, [[np.nan, np.nan]]])
+    clusterer = HDBSCAN(
+        min_samples=3, allow_single_cluster=True, prediction_data=True
+    ).fit(points)
+    data = clusterer.prediction_data_
+    assert data.n_selected_clusters == 1
+    data.placement = data.placement._replace(min_samples=100)
+    _, _, connecting = approximate_predict(clusterer, points[:1], True)
+    assert 0 <= connecting[0] < 100
+
+    def unexpected_query(points):
+        pytest.fail("Label prediction should skip the neighbor search")
+
+    monkeypatch.setattr(data, "query", unexpected_query)
+    data.placement = data.placement._replace(min_samples=101)
+    with pytest.warns(UserWarning, match="min_samples"):
+        labels, probabilities, connecting = approximate_predict(clusterer, points[:1], True)
+    assert (labels[0], probabilities[0], connecting[0]) == (-1, 0.0, -1)
 
 
 def test_scores_without_selected_clusters():

@@ -162,9 +162,16 @@ class PredictionData(object):
 def nearest_mutual_reachability_neighbor(
     neighbor_distances, neighbor_indices, core_distances, min_samples
 ):
-    # A new point is not in the KD-tree, so its min_samples-th nearest training
-    # point is at index min_samples - 1. Fit excludes the point itself, too.
-    point_core_distance = 0.0 if min_samples == 1 else neighbor_distances[min_samples - 1]
+    if neighbor_indices.shape[0] == 0:
+        raise ValueError("Prediction requires at least one training neighbor.")
+    # A new point can use every training row. As at fit time, a missing
+    # neighbor rank gives an infinite core distance and hence zero lambda.
+    if min_samples == 1:
+        point_core_distance = 0.0
+    elif min_samples > neighbor_distances.shape[0]:
+        point_core_distance = np.inf
+    else:
+        point_core_distance = neighbor_distances[min_samples - 1]
     best_index = neighbor_indices[0]
     best_distance = np.inf
     for i in range(neighbor_indices.shape[0]):
@@ -265,6 +272,8 @@ def approximate_predict(clusterer, points_to_predict, return_connecting_points=F
     Each new point is placed in the condensed tree of the fitted clusterer
     through its nearest mutual reachability neighbor, without refitting, so
     the clustering itself never changes and no new clusters are found.
+    If ``min_samples`` exceeds the number of finite training points, all new
+    points are noise with probability zero and connecting point -1.
 
     Parameters
     ----------
@@ -295,11 +304,13 @@ def approximate_predict(clusterer, points_to_predict, return_connecting_points=F
         clusterer, points_to_predict
     )
     n_points = points_to_predict.shape[0]
+    noise_reason = None
     if prediction_data.n_selected_clusters == 0:
-        warn(
-            "Clusterer does not have any defined clusters, new data"
-            " will be automatically predicted as noise."
-        )
+        noise_reason = "Clusterer does not have any defined clusters"
+    elif prediction_data.placement.min_samples > prediction_data.raw_data.shape[0]:
+        noise_reason = "min_samples exceeds the number of finite training points"
+    if noise_reason is not None:
+        warn(f"{noise_reason}, new data will be automatically predicted as noise.")
         labels = np.full(n_points, -1, dtype=np.intp)
         probabilities = np.zeros(n_points, dtype=np.float64)
         connecting_points = np.full(n_points, -1, dtype=np.intp)
@@ -316,6 +327,10 @@ def approximate_predict(clusterer, points_to_predict, return_connecting_points=F
 
 def approximate_predict_scores(clusterer, points_to_predict):
     """Predict GLOSH outlier scores for new points.
+
+    An unavailable neighbor rank gives zero lambda. As in the fitted
+    scores, a subtree with zero maximum lambda gives a score of zero.
+    A model without a condensed tree gives a score of one.
 
     Parameters
     ----------
