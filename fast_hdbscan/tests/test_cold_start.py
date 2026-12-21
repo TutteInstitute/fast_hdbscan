@@ -57,6 +57,21 @@ def _check_compilation():
         for fn in deferred:
             assert not fn.signatures, fn
 
+    if numba.version_info[:2] <= (0, 56):
+        # Loading cached kernels can hide a disagreement between the
+        # distance reductions in different searches on the first import.
+        rng = np.random.default_rng(9)
+        x = np.repeat(rng.normal(size=(8, 10)) * 10, 64, axis=0)
+        x = (x + rng.normal(size=x.shape)).astype(np.float32)
+        tree = numba_kdtree.build_kdtree(x, leaf_size=40)
+        blocked, _ = numba_kdtree._blocked_self_query(tree, 6, False)
+        direct, _ = numba_kdtree.parallel_tree_query(tree, tree.data, 6, True)
+        np.testing.assert_array_equal(blocked, direct)
+        for algorithm in ("boruvka", "boruvka_sesqui"):
+            model = HDBSCAN(min_samples=5, algorithm=algorithm).fit(x)
+            assert len(model._min_spanning_tree) == len(x) - 1
+            assert np.isfinite(model._min_spanning_tree).all()
+
 
 @pytest.mark.skipif(numba.config.DISABLE_JIT, reason="requires Numba dispatchers")
 def test_cold_import_and_first_fit(tmp_path):

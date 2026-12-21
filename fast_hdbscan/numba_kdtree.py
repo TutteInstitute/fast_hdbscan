@@ -518,13 +518,16 @@ def _build_kdtree(data, leaf_size):
     return tree
 
 
+# With Numba 0.56 a fresh compilation can reassociate this reduction
+# differently in the projection and tree kernels. A rounding difference
+# larger than one ULP can exclude the edge that supplied a search cap.
 @numba.njit(
     [
         "f4(f4[::1],f4[::1])",
         "f8(f8[::1],f8[::1])",
         "f8(f4[::1],f8[::1])",
     ],
-    fastmath=True,
+    fastmath=numba.version_info[:2] > (0, 56),
     locals={
         "dim": numba.types.intp,
         "i": numba.types.intp,
