@@ -604,7 +604,9 @@ def compute_minimum_spanning_tree(
     mst_edges : float64[:, :], shape (n_samples - 1, 3)
         Minimum spanning tree edges, columns [src, dst, mrd_weight].
     neighbors : int32[:, :], shape (n_samples, k)
-        Nearest-neighbor indices for each sample.
+        Nearest-neighbor indices for each sample. For weighted KD-tree
+        Borůvka, k is the initial search width excluding self. Exact core
+        distances can depend on points beyond these stored neighbors.
     core_distances : float64[:], shape (n_samples,)
         Core distance for each sample.
     """

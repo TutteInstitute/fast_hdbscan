@@ -123,8 +123,17 @@ distances retain their visit order. In 4D and 5D the neighbor
 search screens eight candidates at a time, then checks surviving
 distances exactly in leaf order. The 5D screen uses a temporary copy
 grouped by coordinate (20 extra bytes per point, shared across workers).
-When zero-weight points fill a neighbor list before the required weight
-is reached, a separate search computes the core distance for that point.
+
+With finite, non-negative sample weights, both backends count each point's
+own weight toward the core distance threshold of ``min_samples + 1``.
+The initial search stores at most ``max(64, min_samples + 1)`` neighbors per
+point, excluding self. If a point needs more weight, its search doubles
+in width until it reaches the threshold or exhausts the positive weights.
+These searches share a tree of positive-weight points and leave the stored
+neighbor lists unchanged. If the total weight falls short, the core distance
+is the distance to the farthest original point, including zero-weight points.
+Changing the stored width can change which tied MST edges are selected,
+so memberships and probabilities can differ even with identical core distances.
 
 Both backends reuse component representatives across MST rounds.
 Late in the search, a component can skip a whole subtree when every point
