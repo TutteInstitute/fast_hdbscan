@@ -8,6 +8,7 @@ from .cluster_trees import (
     extract_leaves,
     get_cluster_label_vector,
     mst_to_linkage_tree,
+    mst_to_linkage_tree_w_sample_weights,
     get_point_membership_strength_vector,
     mask_condensed_tree,
 )
@@ -86,13 +87,49 @@ def _leaf_counts(linkage):
     return counts
 
 
-def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples):
+def _mass_search_bounds(linkage, sample_weights, target):
+    """Bracket a target leaf count using observed masses, never a mass-sized array."""
+    # Each split contributes one extra leaf at every cut up to the smaller
+    # child's mass. Point ids index the weights, internal ids the linkage.
+    masses = np.concatenate((sample_weights, linkage[:, 3].astype(np.float32)))
+    splits = np.minimum(
+        masses[linkage[:, 0].astype(np.intp)], masses[linkage[:, 1].astype(np.intp)]
+    )
+    splits = splits[splits >= 2]  # Same minimum as the row-count search.
+    if not len(splits):
+        return 2, 2, 1, 1
+    if target == 1:
+        return masses[-1], masses[-1], 1, 1
+
+    # The (target - 1)th largest split gives at least target leaves. Tied
+    # masses can skip over the desired count, so consider the next cut too.
+    rank = max(0, len(splits) + 1 - target)
+    splits.partition(rank)
+    lower = splits[rank]
+    lower_count = 1 + np.count_nonzero(splits >= lower)
+    larger = splits[splits > lower]
+    upper = larger.min() if len(larger) else masses[-1]
+    return lower, upper, lower_count, len(larger) + 1
+
+
+def _binary_search_for_n_clusters(
+    uncondensed_tree,
+    approx_n_clusters,
+    n_samples,
+    sample_weights=None,
+    *,
+    return_size=False,
+):
     # Only the histogram and array passes need JIT compilation. Dispatch
     # them just as in the default fit so both paths share the same kernels.
     approx_n_clusters = int(approx_n_clusters)
     lower = 2
     upper = n_samples // 2
-    if upper < lower:
+    if sample_weights is not None:
+        lower, upper, lower_count, upper_count = _mass_search_bounds(
+            uncondensed_tree, sample_weights, approx_n_clusters
+        )
+    elif upper < lower:
         # Size one has different singleton handling.
         lower_tree = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
         upper_tree = condense_tree(uncondensed_tree, upper, lambda_method="hdbscan")
@@ -109,23 +146,41 @@ def _binary_search_for_n_clusters(uncondensed_tree, approx_n_clusters, n_samples
         lower_count = int(counts[lower])
         upper_count = int(counts[upper])
 
-    # Keep the original tie break: more non-noise points wins, then the
+    # Keep the original tie break: more non-noise mass wins, then the
     # larger size. Only the final one or two candidates need point labels.
+    def candidate(size):
+        if sample_weights is None:
+            tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan")
+        else:
+            tree = condense_tree(
+                uncondensed_tree,
+                size,
+                sample_weights=sample_weights,
+                lambda_method="hdbscan",
+            )
+        leaves = extract_leaves(tree)
+        labels = get_cluster_label_vector(tree, leaves, 0.0, n_samples)
+        return tree, leaves, labels
+
+    def assigned_mass(labels):
+        if sample_weights is None:
+            return np.count_nonzero(labels >= 0)
+        return np.sum(sample_weights[labels >= 0], dtype=np.float64)
+
     lower_error = abs(lower_count - approx_n_clusters)
     upper_error = abs(upper_count - approx_n_clusters)
     size = lower if lower_error < upper_error else upper
-    tree = condense_tree(uncondensed_tree, size, lambda_method="hdbscan")
-    leaves = extract_leaves(tree)
-    labels = get_cluster_label_vector(tree, leaves, 0.0, n_samples)
+    tree, leaves, labels = candidate(size)
     if lower_error == upper_error and lower != upper:
-        other = condense_tree(uncondensed_tree, lower, lambda_method="hdbscan")
-        other_leaves = extract_leaves(other)
-        other_labels = get_cluster_label_vector(other, other_leaves, 0.0, n_samples)
-        if np.count_nonzero(other_labels >= 0) > np.count_nonzero(labels >= 0):
+        other, other_leaves, other_labels = candidate(lower)
+        if assigned_mass(other_labels) > assigned_mass(labels):
             tree, leaves, labels = other, other_leaves, other_labels
+            size = lower
     strengths = get_point_membership_strength_vector(
         tree, leaves, labels, cluster_deaths(tree)
     )
+    if return_size:
+        return leaves, labels, strengths, size
     return leaves, labels, strengths
 
 
@@ -138,6 +193,10 @@ def binary_search_for_n_clusters(
     sample_weights=None,
     reproducible=False,
 ):
+    if sample_weights is not None:
+        from .hdbscan import _check_sample_weight
+
+        sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
     numba_tree = build_kdtree(data.astype(np.float32))
     edges, _, _ = parallel_boruvka(
         numba_tree,
@@ -150,19 +209,27 @@ def binary_search_for_n_clusters(
         ),
         reproducible=reproducible,
     )
-    sorted_mst = sort_mst_edges(edges)
-    uncondensed_tree = mst_to_linkage_tree(sorted_mst)
+    uncondensed_tree = _linkage(edges, sample_weights)
 
     n_samples = data.shape[0]
 
     leaves, clusters, strengths = _binary_search_for_n_clusters(
-        uncondensed_tree, approx_n_clusters, n_samples
+        uncondensed_tree, approx_n_clusters, n_samples, sample_weights
     )
     return clusters, strengths
 
 
+def _linkage(edges, sample_weights):
+    sorted_mst = sort_mst_edges(edges)
+    if sample_weights is None:
+        return mst_to_linkage_tree(sorted_mst)
+    return mst_to_linkage_tree_w_sample_weights(sorted_mst, sample_weights)
+
+
 @numba.njit(cache=NUMBA_CACHE)
-def min_cluster_size_barcode(cluster_tree, n_points, min_size, weighted=True):
+def min_cluster_size_barcode(
+    cluster_tree, n_points, min_size, weighted=True, total_mass=None
+):
     """Return size intervals, parent IDs and optional split weights.
 
     Keep the original split weights for callers of this helper. PLSCAN
@@ -174,7 +241,7 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size, weighted=True):
     size_deaths = np.empty(n_nodes, dtype=np.float32)
     size_births = np.full(n_nodes, min_size, dtype=np.float32)
     weights[0] = 0
-    size_deaths[0] = n_points
+    size_deaths[0] = n_points if total_mass is None else total_mass
     parents[0] = n_points
 
     # Iterate over row-pairs in reverse order
@@ -187,10 +254,12 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size, weighted=True):
         if lv == 0:
             # An infinite bridge joins independent components. Each ends
             # at its own size, and their artificial parent is never a leaf.
-            size_births[parent] = n_points
+            # A valid split mass can equal n_points. Use a negative marker
+            # for artificial parents until the next bridge consumes them.
+            size_births[parent] = -1
             for row in (idx - 1, idx):
                 child = cluster_tree.child[row] - n_points
-                if size_births[child] == n_points:
+                if size_births[child] < 0:
                     # Another artificial join lower down the bridge chain.
                     size_births[child] = min_size
                     size_deaths[child] = min_size
@@ -208,6 +277,8 @@ def min_cluster_size_barcode(cluster_tree, n_points, min_size, weighted=True):
             size_births[out_idx - 1], size_births[out_idx], death_size
         )
 
+    if size_births[0] < 0:
+        size_births[0] = size_deaths[0]
     return size_births, size_deaths, parents, weights
 
 
@@ -328,6 +399,31 @@ def select_diverse_peaks(
     return selected_peaks[:n_selected]
 
 
+def _normalize_edge_distances(edges, core_distances, sample_weights, min_samples):
+    """Rescale the MST using the core-distance distribution by sample mass."""
+    valid = np.isfinite(core_distances)
+    if sample_weights is not None:
+        # With at least one unit per row, min_samples=1 gives ordinary
+        # distances, like an unweighted fit on repeated observations.
+        if min_samples == 1 and np.all(sample_weights >= 1):
+            return
+        valid &= sample_weights > 0
+    finite_core = core_distances[valid]
+    if not len(finite_core):
+        return
+    if sample_weights is None:
+        mean = np.mean(finite_core)
+    else:
+        mean = np.average(finite_core, weights=sample_weights[valid].astype(np.float64))
+    minimum = np.min(finite_core)
+    if mean > minimum and np.isfinite(mean):
+        edges[:, 2] -= minimum
+        if sample_weights is not None:
+            # An edge between two zero-mass rows can lie below that minimum.
+            np.maximum(edges[:, 2], 0, out=edges[:, 2])
+        edges[:, 2] /= mean - minimum
+
+
 def build_cluster_layers(
     data,
     *,
@@ -348,13 +444,15 @@ def build_cluster_layers(
     verbose=False,
     return_best_layer=False,
 ):
-    from .hdbscan import compute_minimum_spanning_tree
+    from .hdbscan import _check_sample_weight, compute_minimum_spanning_tree
 
     if persistence_measure not in ("size", "weighted"):
         raise ValueError("persistence_measure must be 'size' or 'weighted'.")
 
     n_samples = data.shape[0]
     min_cluster_size = base_min_cluster_size
+    if sample_weights is not None and metric == "euclidean":
+        sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
 
     if verbose:
         print("Computing MST ...")
@@ -381,39 +479,47 @@ def build_cluster_layers(
         )
         return (*result, 0) if return_best_layer else result
 
-    finite_core = core_distances[np.isfinite(core_distances)]
-    if len(finite_core) > 0:
-        mean_core_distance = np.mean(finite_core)
-        min_core_distance = np.min(finite_core)
-    else:
-        mean_core_distance = 0.0
-        min_core_distance = 0.0
-    if mean_core_distance > min_core_distance and np.isfinite(mean_core_distance):
-        edges[:, 2] -= min_core_distance
-        edges[:, 2] /= mean_core_distance - min_core_distance
-    sorted_mst = sort_mst_edges(edges)
-    uncondensed_tree = mst_to_linkage_tree(sorted_mst)
+    _normalize_edge_distances(edges, core_distances, sample_weights, min_samples)
+    # Keep the existing count search and tie breaks for unit masses.
+    if (
+        base_n_clusters is not None
+        and sample_weights is not None
+        and np.all(sample_weights == 1)
+    ):
+        sample_weights = None
+    uncondensed_tree = _linkage(edges, sample_weights)
     if verbose:
         print("MST to linkage tree complete.")
         print("Finding optimal resolution layers ...")
     layer_deaths = None
     if base_n_clusters is not None:
-        leaves, clusters, strengths = _binary_search_for_n_clusters(
-            uncondensed_tree, base_n_clusters, n_samples=n_samples
+        leaves, clusters, strengths, cut = _binary_search_for_n_clusters(
+            uncondensed_tree,
+            base_n_clusters,
+            n_samples,
+            sample_weights,
+            return_size=True,
         )
-        cluster_sizes = np.bincount(clusters[clusters >= 0])
-        if len(cluster_sizes) > 0:
-            min_cluster_size = max(1, np.min(cluster_sizes))
+        if sample_weights is not None:
+            # Reuse the exact split mass. Re-summing rows in label order
+            # can round across the cut and invalidate the selected leaf ids.
+            min_cluster_size = cut
         else:
-            min_cluster_size = base_min_cluster_size
-        # Still need condensed tree for later processing
+            cluster_sizes = np.bincount(clusters[clusters >= 0])
+            if len(cluster_sizes) > 0:
+                min_cluster_size = max(1, np.min(cluster_sizes))
+    if sample_weights is None:
         condensed_tree = condense_tree(
             uncondensed_tree, min_cluster_size, lambda_method="plscan"
         )
     else:
         condensed_tree = condense_tree(
-            uncondensed_tree, base_min_cluster_size, lambda_method="plscan"
+            uncondensed_tree,
+            min_cluster_size,
+            sample_weights=sample_weights,
+            lambda_method="plscan",
         )
+    if base_n_clusters is None:
         leaves = extract_leaves(condensed_tree)
         clusters = get_cluster_label_vector(condensed_tree, leaves, 0.0, n_samples)
         layer_deaths = cluster_deaths(condensed_tree)
@@ -421,10 +527,16 @@ def build_cluster_layers(
             condensed_tree, leaves, clusters, layer_deaths
         )
 
-    cluster_tree = mask_condensed_tree(condensed_tree, condensed_tree.child >= n_samples)
+    cluster_tree = mask_condensed_tree(
+        condensed_tree, condensed_tree.child >= n_samples
+    )
     if len(cluster_tree.child):
         births, deaths, _, weights = min_cluster_size_barcode(
-            cluster_tree, n_samples, min_cluster_size, persistence_measure == "weighted"
+            cluster_tree,
+            n_samples,
+            min_cluster_size,
+            persistence_measure == "weighted",
+            uncondensed_tree[-1, 3],
         )
         sizes, total_persistence = compute_total_persistence(births, deaths, weights)
         peaks = select_diverse_peaks(
