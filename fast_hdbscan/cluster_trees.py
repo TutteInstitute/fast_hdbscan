@@ -286,29 +286,21 @@ def cluster_tree_leaves(cluster_tree, n_points):
 def cluster_tree_from_condensed_tree_bcubed(
     condensed_tree, cluster_tree, label_indices
 ):
-    # This functions returns a cluster_tree with virtual nodes (if applicable).
+    """Add labeled points that fell out of non-leaf clusters as virtual nodes."""
+    if len(cluster_tree.child) == 0:
+        return cluster_tree
 
-    label_indices_list = list(label_indices.keys())
-    cluster_tree_parents = list(cluster_tree.parent)
-
-    # A labeled node that has no children and who's parent is not a leaf cluster, then it must be
-    # a noisy node (virtual node).
-
-    mask1 = condensed_tree.child_size > 1
-    mask2 = condensed_tree.child_size == 1
-    mask3 = np.array([child in label_indices_list for child in condensed_tree.child])
-    mask4 = np.array(
-        [parent in cluster_tree_parents for parent in condensed_tree.parent]
-    )  # check that it's not a leaf cluster
-
-    mask = mask1 | (mask2 & mask3 & mask4)
-
-    return CondensedTree(
-        condensed_tree.parent[mask],
-        condensed_tree.child[mask],
-        condensed_tree.lambda_val[mask],
-        condensed_tree.child_size[mask],
-    )
+    root = condensed_tree.parent.min()
+    clusters = set(cluster_tree.child)
+    split_parents = set(cluster_tree.parent)
+    mask = np.empty(len(condensed_tree.child), dtype=np.bool_)
+    for i, child in enumerate(condensed_tree.child):
+        if child < root:
+            mask[i] = child in label_indices and condensed_tree.parent[i] in split_parents
+        else:
+            # Keep exactly the eligible clusters from the original cluster tree.
+            mask[i] = child in clusters
+    return mask_condensed_tree(condensed_tree, mask)
 
 
 @numba.njit(cache=NUMBA_CACHE)
@@ -566,7 +558,9 @@ def score_condensed_tree_nodes(condensed_tree):
     result = {root: np.float32(0.0)}
 
     for i in range(condensed_tree.parent.shape[0]):
-        if condensed_tree.child[i] >= root and condensed_tree.child_size[i] > 1:
+        # A cluster of mass one can still parent point rows. Initialize its
+        # stability even when the selection tree excludes it.
+        if condensed_tree.child[i] >= root:
             child = condensed_tree.child[i]
             result[child] = -condensed_tree.lambda_val[i] * condensed_tree.child_size[i]
 
