@@ -776,7 +776,10 @@ def sample_weight_core_distance(
             k = neighbors.shape[1]
             # Skip sorting every row when even the full data cannot suffice.
             # Near the threshold, let each distance-ordered sum decide.
-            total = np.sum(sample_weights, dtype=np.float64)
+            # Numba 0.56's parallel sum does not accept a dtype keyword.
+            total = 0.0
+            for weight in sample_weights:
+                total += weight
             margin = 2 * len(sample_weights) * np.finfo(np.float64).eps
             if total * (1.0 + margin) < min_samples + 1:
                 for pos in numba.prange(len(pending)):
