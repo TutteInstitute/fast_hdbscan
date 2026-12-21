@@ -983,16 +983,7 @@ def _boruvka_mst(tree, min_samples, sample_weights, leaf_queries):
     return edges, result, np.sqrt(core)
 
 
-@numba.njit(
-    numba.types.Tuple((numba.float64[:, ::1], numba.int32[:, :], numba.float32[::1]))(
-        NumbaKDTreeType,
-        numba.int64,
-        numba.int64,
-        numba.float32[::1],
-        numba.types.boolean,
-    ),
-    cache=NUMBA_CACHE,
-)
+@numba.njit(cache=NUMBA_CACHE)
 def parallel_boruvka(
     tree,
     n_threads,
