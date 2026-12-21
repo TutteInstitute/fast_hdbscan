@@ -12,6 +12,12 @@
 #
 import os
 import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 sys.path.insert(0, os.path.abspath(".."))
 sys.path.insert(0, os.path.abspath("."))
@@ -23,8 +29,9 @@ project = 'fast_hdbscan'
 copyright = '2023, Leland McInnes'
 author = 'Leland McInnes'
 
-# The full version, including alpha/beta/rc tags
-release = '0.1'
+# Read the checkout's version without importing the package or compiling Numba.
+with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as metadata:
+    release = tomllib.load(metadata)["project"]["version"]
 
 
 master_doc = "index"
@@ -75,14 +82,9 @@ html_theme_options = {"navigation_depth": 3, "logo_only": True}
 
 html_logo = "hdbscan_logo_rtd.png"
 
-# Add any paths that contain custom static files (such as style sheets) here,
-# relative to this directory. They are copied after the builtin static files,
-# so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ['_static']
-
 # Example configuration for intersphinx: refer to the Python standard library.
 intersphinx_mapping = {
     "python": ("https://docs.python.org/{.major}".format(sys.version_info), None),
-    "numpy": ("https://docs.scipy.org/doc/numpy/", None),
-    "scikit-learn": ("https://scikit-learn.org/", None),
+    "numpy": ("https://numpy.org/doc/stable/", None),
+    "scikit-learn": ("https://scikit-learn.org/stable/", None),
 }
