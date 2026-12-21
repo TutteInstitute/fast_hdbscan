@@ -412,13 +412,37 @@ def min_exemplar_distances(points, exemplars, exemplar_labels, n_clusters):
     return distances
 
 
+def _lambda_ratio(numerator, denominator):
+    """Divide nonnegative lambdas, broadcasting over the denominator's shape."""
+    positive = numerator > 0
+    # Positive / 0 gives infinity so exp(-ratio) is zero.
+    with np.errstate(divide="ignore"):
+        # Check one lambda per point before allocating a point-by-cluster mask.
+        if positive.all() and np.isfinite(numerator).all():
+            return numerator / denominator
+
+        # At zero distance, equal infinite lambdas have ratio one. A finite
+        # lambda relative to infinity gives zero, as does zero height (0/0).
+        ratio = np.empty_like(denominator)
+        ratio[...] = np.isinf(numerator)
+        np.divide(
+            numerator,
+            denominator,
+            out=ratio,
+            where=positive & np.isfinite(denominator),
+        )
+    return ratio
+
+
 def all_points_membership_vectors(clusterer):
     """Soft cluster membership of every point the clusterer was fit on.
 
     Follows hdbscan's ``all_points_membership_vectors``: each point's vector
     combines its distance to each cluster's exemplars with the lambda at which
     its place in the condensed tree merges with each cluster, scaled by the
-    probability that it belongs to any cluster at all.
+    probability that it belongs to any cluster at all. A point merging with
+    a selected cluster at infinite lambda (zero distance) has total
+    membership probability one.
 
     Parameters
     ----------
@@ -469,14 +493,14 @@ def all_points_membership_vectors(clusterer):
     heights = merge_heights(points, placement)
     point_lambda = placement.node_lambda[points]
     point_max_lambda = placement.max_child_lambda[placement.node_parent[points]] + 1e-8
-    with np.errstate(divide="ignore"):
-        scores = np.exp(-(point_max_lambda[:, None] / heights))
-    outlier_vectors = np.exp(scores - np.nanmax(scores))
+    scores = np.exp(-_lambda_ratio(point_max_lambda[:, None], heights))
+    outlier_vectors = np.exp(scores - scores.max())
     outlier_vectors /= outlier_vectors.sum(axis=1, keepdims=True)
 
     nearest_cluster = placement.selected_clusters[heights.argmax(axis=1)]
-    prob_in_some_cluster = heights.max(axis=1) / np.maximum(
-        placement.max_child_lambda[nearest_cluster], point_lambda
+    prob_in_some_cluster = _lambda_ratio(
+        heights.max(axis=1),
+        np.maximum(placement.max_child_lambda[nearest_cluster], point_lambda),
     )
 
     vectors = distance_vectors * outlier_vectors
