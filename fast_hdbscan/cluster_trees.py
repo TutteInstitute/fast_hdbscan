@@ -170,6 +170,7 @@ def condense_tree(
     )
     idx = 0
     reciprocal = lambda_method == "hdbscan"
+    terminal = np.inf if reciprocal else plscan_lambda_value(0.0)
     while start < end:
         row = queue[start] - n
         parent = labels[start]
@@ -189,11 +190,11 @@ def condense_tree(
             else (np.float32(1.0) if sample_weights is None else sample_weights[right])
         )
 
-        # A singleton on the left falls out when its sibling survives,
-        # including a pair of heavy points on the weighted path.
+        # A weighted point can represent an entire cluster. Test both
+        # children by mass regardless of their position in the linkage.
         keep_left = left_size >= min_cluster_size
         keep_right = right_size >= min_cluster_size
-        if left < n and keep_right:
+        if sample_weights is None and left < n and keep_right:
             keep_left = False
 
         if keep_left and keep_right:
@@ -213,7 +214,7 @@ def condense_tree(
                     labels[end] = label
                     end += 1
                 elif sample_weights is not None:
-                    idx = _emit_point(tree, idx, label, child, np.inf, sample_weights)
+                    idx = _emit_point(tree, idx, label, child, terminal, sample_weights)
         elif keep_left or keep_right:
             survivor = left if keep_left else right
             dropped = right if keep_left else left
@@ -222,7 +223,7 @@ def condense_tree(
                 labels[end] = parent
                 end += 1
             elif sample_weights is not None:
-                idx = _emit_point(tree, idx, parent, survivor, np.inf, sample_weights)
+                idx = _emit_point(tree, idx, parent, survivor, terminal, sample_weights)
             if dropped < n:
                 idx = _emit_point(tree, idx, parent, dropped, value, sample_weights)
             else:
@@ -263,13 +264,13 @@ def condense_tree(
 def extract_leaves(condensed_tree, allow_single_cluster=True):
     n_nodes = condensed_tree.parent.max() + 1
     n_points = condensed_tree.parent.min()
-    leaf_indicator = np.ones(n_nodes, dtype=np.bool_)
-    leaf_indicator[:n_points] = False
+    leaf_indicator = np.zeros(n_nodes, dtype=np.bool_)
+    leaf_indicator[condensed_tree.parent] = True
 
-    for parent, child, child_size in zip(
-        condensed_tree.parent, condensed_tree.child, condensed_tree.child_size
-    ):
-        if child >= n_points and child_size > 1:
+    # Parents precede descendants. A cluster of mass one can itself have
+    # point rows, whereas an empty singleton has no rows to select.
+    for parent, child in zip(condensed_tree.parent, condensed_tree.child):
+        if n_points <= child < n_nodes and leaf_indicator[child]:
             leaf_indicator[parent] = False
 
     return np.nonzero(leaf_indicator)[0]

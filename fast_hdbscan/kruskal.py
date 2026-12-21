@@ -20,7 +20,7 @@ Rich Hakim 2026_03_05.  JIT and algorithm design with Claude Code.
 import numpy as np
 import numba
 
-from .numba_kdtree import parallel_tree_query
+from .numba_kdtree import _SELF_QUERY_WIDTH, parallel_tree_query
 from .variables import NUMBA_CACHE
 
 
@@ -840,8 +840,8 @@ def kruskal_mst_from_feature_matrix(
         - None : compute exact MST via full pairwise distances (O(n^2) memory).
         - int  : approximate MST via KNN subgraph (O(n*k) memory, faster).
     sample_weights : float32[:] or None
-        Weighted core distances (Boruvka-compatible).  Not supported with
-        knn_k=None (full pairwise).
+        Compute exact weighted core distances, widening the search beyond
+        knn_k as needed without adding graph edges. Requires integer knn_k.
     reproducible  : bool
         Ignored; Kruskal is inherently deterministic.
     cannot_link   : scipy sparse matrix or None
@@ -974,23 +974,36 @@ def _kruskal_mst_knn(numba_tree, min_samples, knn_k, sample_weights, cl):
     neighbors_out  : int32[:, :],   shape (n, k)
     core_distances : float64[:],    shape (n,)
     """
-    from .boruvka import sample_weight_core_distance
-
     n = numba_tree.data.shape[0]
 
     if sample_weights is not None:
-        mean_sw = float(np.mean(sample_weights))
-        k_for_core = int(2 * min_samples / mean_sw)
-        k_query = max(knn_k, k_for_core) + 1  # +1 for self
-        distances_raw, neighbors_raw = parallel_tree_query(
-            numba_tree, numba_tree.data, k=k_query
+        from .boruvka import (
+            _neighbors_with_self,
+            _weighted_query_width,
+            sample_weight_core_distance,
         )
-        core_distances = sample_weight_core_distance(
-            distances_raw, neighbors_raw, sample_weights, min_samples
-        ).astype(np.float64)
-        knn_dists = distances_raw[:, 1:].astype(np.float64)
-        knn_indices = neighbors_raw[:, 1:].astype(np.int32)
-        neighbors_out = neighbors_raw[:, 1:]
+
+        if not isinstance(knn_k, (int, np.integer)) or knn_k < 1:
+            raise ValueError("knn_k must be a positive integer.")
+        if len(sample_weights) != n:
+            raise ValueError("Expected one sample weight per point.")
+
+        # Search in squared units. Limit any extra columns for core distances
+        # to a short initial search and let Boruvka retry only deficient rows.
+        graph_stop = min(int(knn_k) + 1, n)  # Column zero is self, even on ties.
+        core_width = min(
+            _SELF_QUERY_WIDTH, _weighted_query_width(sample_weights, min_samples)
+        )
+        distances, neighbors = _neighbors_with_self(
+            numba_tree, max(graph_stop, core_width), leaf_queries=True
+        )
+        cores = sample_weight_core_distance(
+            distances, neighbors, sample_weights, min_samples, numba_tree
+        )
+        core_distances = np.sqrt(cores, dtype=np.float64)
+        knn_dists = np.sqrt(distances[:, 1:graph_stop], dtype=np.float64)
+        # Copy so a wider working buffer does not survive in the estimator.
+        neighbors_out = knn_indices = neighbors[:, 1:graph_stop].copy()
 
     elif min_samples > 1:
         k_query = max(knn_k, min_samples) + 1  # +1 for self

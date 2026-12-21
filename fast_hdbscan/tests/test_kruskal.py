@@ -470,6 +470,79 @@ def test_kruskal_knn_k_less_than_min_samples():
     assert mst.shape == (n - 1, 3)
 
 
+@pytest.mark.parametrize(
+    "kind, knn_k",
+    [("heavy", 2), ("light", 7), ("zeros", 5), ("insufficient", 12), ("ties", 200)],
+)
+def test_weighted_kruskal_core_distances(kind, knn_k):
+    # Only the edge set is approximate. Core distances use the first radius
+    # containing min_samples + 1 mass, including the query point itself.
+    n, min_samples = 169, 5
+    x = np.random.default_rng(42).normal(size=(n, 3)).astype(np.float32)
+    weights = np.ones(n, dtype=np.float32)
+    if kind == "heavy":
+        # A high global mean hides many neighborhoods with ordinary weights.
+        weights[-1] = 1000
+    elif kind in ("light", "zeros"):
+        # Some queries must look beyond a light cloud and the sorted-list limit.
+        x[80:] += 50
+        weights[:80] = 1 / 16
+        if kind == "zeros":
+            weights[::3] = 0
+        x[1:24] = x[0]
+    elif kind == "insufficient":
+        # Unreachable ranks use the farthest original point, even at zero weight.
+        weights[:] = 1 / 64
+        weights[-1] = 0
+        x[-1] += 100
+    else:
+        x[1:50] = x[0]
+        weights[0] = 0.001
+
+    edges, neighbors, cores = compute_minimum_spanning_tree(
+        x, min_samples=min_samples, algorithm="kruskal",
+        sample_weights=weights, knn_k=knn_k,
+    )
+    dists = distance.cdist(x, x)
+    order = np.argsort(dists, axis=1)
+    mass = np.cumsum(weights[order], axis=1, dtype=np.float64)
+    rank = np.minimum((mass < min_samples + 1).sum(axis=1), n - 1)
+    expected = dists[np.arange(n), order[np.arange(n), rank]]
+    np.testing.assert_allclose(cores, expected, rtol=1e-5)
+
+    # Wider core searches must leave the requested graph unchanged.
+    width = min(knn_k, n - 1)
+    assert neighbors.shape == (n, width)
+    assert np.all((neighbors >= 0) & (neighbors < n))
+    assert np.all(neighbors != np.arange(n)[:, None])
+    assert np.all(np.diff(np.sort(neighbors, axis=1), axis=1) > 0)
+    np.testing.assert_allclose(
+        np.take_along_axis(dists, neighbors, axis=1),
+        np.sort(dists, axis=1)[:, 1:width + 1],
+        rtol=1e-5,
+    )
+    finite = edges[np.isfinite(edges[:, 2])]
+    src, dst = finite[:, :2].astype(int).T
+    graph = np.zeros((n, n), dtype=bool)
+    graph[np.arange(n)[:, None], neighbors] = True
+    n_components = sparse.csgraph.connected_components(
+        graph, directed=False, return_labels=False
+    )
+    assert len(finite) == n - n_components
+    assert np.all(graph[src, dst] | graph[dst, src])
+    mrd = np.maximum(dists[src, dst], np.maximum(expected[src], expected[dst]))
+    np.testing.assert_allclose(finite[:, 2], mrd, rtol=1e-5)
+
+
+@pytest.mark.parametrize("knn_k", [-1, 0, 2.5])
+def test_weighted_kruskal_requires_positive_graph_width(knn_k):
+    with pytest.raises(ValueError, match="knn_k"):
+        compute_minimum_spanning_tree(
+            _X_blobs, min_samples=5, algorithm="kruskal", knn_k=knn_k,
+            sample_weights=np.ones(len(_X_blobs), dtype=np.float32),
+        )
+
+
 @pytest.mark.parametrize("min_samples", [1, 5])
 def test_hdbscan_kruskal_brute_label_parity(min_samples):
     """HDBSCAN with knn_k=None (brute Kruskal) vs Boruvka on blobs."""

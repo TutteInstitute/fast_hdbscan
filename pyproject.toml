@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fast_hdbscan"
-version = "0.3.4"
+version = "0.4.0"
 authors = [{name = "Leland McInnes", email = "leland.mcinnes@gmail.com"}]
 maintainers = [{name = "Leland McInnes", email = "leland.mcinnes@gmail.com"}]
 description = "A fast multicore version of HDBSCAN and PLSCAN clustering algorithms."
@@ -23,7 +23,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.21",
-    "numba>=0.56",
+    "numba>=0.63",
     "scikit-learn>=1.6",
 ]
 
