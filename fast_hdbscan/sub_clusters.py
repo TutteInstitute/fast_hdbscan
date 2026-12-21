@@ -333,13 +333,9 @@ def find_sub_clusters(
     # Recover finite data points
     data = clusterer._raw_data
     num_points = data.shape[0]
-    last_outlier = np.searchsorted(
-        clusterer._condensed_tree["lambda_val"], 0.0, side="right"
-    )
-    if last_outlier > 0:
-        finite_index = np.setdiff1d(
-            np.arange(data.shape[0]), clusterer._condensed_tree["child"][:last_outlier]
-        )
+    # Zero lambda can also mark a disconnected component in a finite fit.
+    finite_index = clusterer._finite_index
+    if finite_index is not None:
         data = data[finite_index]
         cluster_labels = cluster_labels[finite_index]
         cluster_probabilities = cluster_probabilities[finite_index]
@@ -354,7 +350,7 @@ def find_sub_clusters(
                 "when providing values as lens_callback, they must have"
                 f"the same length as the data, {len(lens_callback)} != {data.shape[0]}"
             )
-        if last_outlier > 0:
+        if finite_index is not None:
             lens_values = lens_callback[finite_index]
         else:
             lens_values = lens_callback
@@ -416,7 +412,7 @@ def find_sub_clusters(
         )
 
     # Reset for infinite data points
-    if last_outlier > 0:
+    if finite_index is not None:
         (
             labels,
             probabilities,
@@ -622,5 +618,6 @@ class SubClusterDetector(ClusterMixin, BaseEstimator):
             msg="You first need to fit the BranchDetector model before accessing the linkage trees",
         )
         return [
-            MinimumSpanningTree(tree, self._raw_data) for tree in self._spanning_trees
+            MinimumSpanningTree(tree, self._raw_data, points)
+            for tree, points in zip(self._spanning_trees, self.cluster_points_)
         ]

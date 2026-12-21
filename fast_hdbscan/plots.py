@@ -790,9 +790,11 @@ class SingleLinkageTree(object):
 
 
 class MinimumSpanningTree(object):
-    def __init__(self, mst, data):
+    def __init__(self, mst, data, row_indices=None):
         self._mst = mst
         self._data = data
+        # Edges use local indices for plotting. Export original row IDs.
+        self._row_indices = row_indices
 
     def plot(self, axis=None, node_size=40, node_color='k',
              node_alpha=0.8, edge_alpha=0.5, edge_cmap='viridis_r',
@@ -846,17 +848,22 @@ class MinimumSpanningTree(object):
         except ImportError:
             raise ImportError('You must install the matplotlib library to plot the minimum spanning tree.')
 
-        if self._data.shape[0] > 32767:
+        rows = self._row_indices
+        if (len(self._data) if rows is None else len(rows)) > 32767:
             warn('Too many data points for safe rendering of an minimal spanning tree!')
             return None
 
         if axis is None:
             axis = plt.gca()
 
-        if self._data.shape[1] > 2:
-            projection = _project_to_2d(self._data)
-        else:
-            projection = self._data.copy()
+        data = self._data
+        if rows is not None:
+            if np.ndim(node_color) and len(node_color) == len(data):
+                node_color = np.asarray(node_color)[rows]
+            if np.ndim(node_size) and len(node_size) == len(data):
+                node_size = np.asarray(node_size)[rows]
+            data = data[rows]
+        projection = _project_to_2d(data) if data.shape[1] > 2 else data
 
         if vary_line_width:
             line_width = edge_linewidth * (np.log(self._mst.T[2].max() / self._mst.T[2]) + 1.0)
@@ -880,9 +887,11 @@ class MinimumSpanningTree(object):
         return axis
 
     def to_numpy(self):
-        """Return a numpy array of weighted edges in the minimum spanning tree
-        """
-        return self._mst.copy()
+        """Return weighted edges with endpoints in the original input rows."""
+        edges = self._mst.copy()
+        if self._row_indices is not None:
+            edges[:, :2] = self._row_indices[edges[:, :2].astype(np.intp)]
+        return edges
 
     def to_pandas(self):
         """Return a Pandas dataframe of the minimum spanning tree.
@@ -897,9 +906,10 @@ class MinimumSpanningTree(object):
         except ImportError:
             raise ImportError('You must have pandas installed to export pandas DataFrames')
 
-        result = DataFrame({'from': self._mst.T[0].astype(int),
-                            'to': self._mst.T[1].astype(int),
-                            'distance': self._mst.T[2]})
+        edges = self.to_numpy()
+        result = DataFrame({'from': edges[:, 0].astype(int),
+                            'to': edges[:, 1].astype(int),
+                            'distance': edges[:, 2]})
         return result
 
     def to_networkx(self):
@@ -911,16 +921,16 @@ class MinimumSpanningTree(object):
         associated point.
         """
         try:
-            from networkx import Graph, set_node_attributes
+            from networkx import Graph
         except ImportError:
             raise ImportError('You must have networkx installed to export networkx graphs')
 
         result = Graph()
-        for row in self._mst:
-            result.add_edge(row[0], row[1], weight=row[2])
-
-        data_dict = {index: tuple(row) for index, row in enumerate(self._data)}
-        set_node_attributes(result, data_dict, 'data')
+        rows = range(len(self._data)) if self._row_indices is None else self._row_indices
+        for i in rows:
+            result.add_node(i, data=tuple(self._data[i]))
+        for left, right, distance in self.to_numpy():
+            result.add_edge(int(left), int(right), weight=distance)
 
         return result
 
