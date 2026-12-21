@@ -181,6 +181,36 @@ def to_numpy_rec_array(named_tuple_tree):
     return result
 
 
+def _finite_rows(X, sample_weight, y=None):
+    """Filter dense feature rows and return their positions in the raw input."""
+    if sample_weight is not None:
+        sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float32)
+
+    # Avoid a per-row reduction, indexing arrays and copies on finite inputs.
+    finite = np.isfinite(X)
+    if finite.all():
+        return X, y, sample_weight, None, None
+
+    keep = finite.all(axis=1)
+    index = np.flatnonzero(keep)
+    if not len(index):
+        raise ValueError("X must contain at least one fully finite row.")
+
+    if y is not None:
+        y = y[index]
+    if sample_weight is not None:
+        sample_weight = sample_weight[index]
+        if not sample_weight.any():
+            raise ValueError("Sample weights on finite rows must not all be zero.")
+    return X[index], y, sample_weight, index, np.flatnonzero(~keep)
+
+
+def _restore_rows(values, index, n_samples, fill):
+    result = np.full(n_samples, fill, dtype=values.dtype)
+    result[index] = values
+    return result
+
+
 def _remap_node_ids(node_ids, internal_to_raw, outlier_count):
     """Map point ids to raw row ids and shift cluster ids past the outliers."""
     finite_count = len(internal_to_raw)
@@ -207,27 +237,19 @@ def remap_condensed_tree(tree, internal_to_raw, outliers):
     tree: condensed_tree
     internal_to_raw: dict
         a mapping from internal integer index to the raw integer index
-    finite_index: ndarray
-        Boolean array of which entries in the raw data were finite
+    outliers: iterable
+        Original indices of the excluded rows
     """
     outlier_count = len(outliers)
     tree["child"] = _remap_node_ids(tree["child"], internal_to_raw, outlier_count)
     tree["parent"] += outlier_count
 
-    outlier_list = []
-    root = tree[0][0]  # Should I check to be sure this is the minimal lambda?
-    for outlier in outliers:
-        outlier_list.append((root, outlier, 0, 1))
-
-    outlier_tree = np.array(
-        outlier_list,
-        dtype=[
-            ("parent", np.intp),
-            ("child", np.intp),
-            ("lambda_val", float),
-            ("child_size", np.intp),
-        ],
-    )
+    root = len(internal_to_raw) + outlier_count
+    if len(internal_to_raw) == 1:
+        # No merges were possible. The one retained point exits at the root.
+        outliers = [*outliers, internal_to_raw[0]]
+    outlier_list = [(root, outlier, 0, 1) for outlier in outliers]
+    outlier_tree = np.array(outlier_list, dtype=tree.dtype)
     tree = np.append(outlier_tree, tree)
     return tree
 
@@ -243,8 +265,8 @@ def remap_single_linkage_tree(tree, internal_to_raw, outliers):
     tree: single_linkage_tree
     internal_to_raw: dict
         a mapping from internal integer index to the raw integer index
-    finite_index: ndarray
-        Boolean array of which entries in the raw data were finite
+    outliers: iterable
+        Original indices of the excluded rows
     """
     outlier_count = len(outliers)
     for column in (0, 1):
@@ -253,12 +275,13 @@ def remap_single_linkage_tree(tree, internal_to_raw, outliers):
         )
 
     outlier_tree = np.zeros((len(outliers), 4))
-    last_cluster_id = tree[tree.shape[0] - 1][0:2].max()
-    last_cluster_size = tree[tree.shape[0] - 1][3]
+    # Merge i creates node n + i. A singleton starts at its raw point id.
+    n = len(internal_to_raw) + outlier_count
+    root = n + len(tree) - 1 if len(tree) else internal_to_raw[0]
+    size = tree[-1, 3] if len(tree) else 1
     for i, outlier in enumerate(outliers):
-        outlier_tree[i] = (outlier, last_cluster_id + 1, np.inf, last_cluster_size + 1)
-        last_cluster_id += 1
-        last_cluster_size += 1
+        outlier_tree[i] = (outlier, root, np.inf, size + i + 1)
+        root = n + len(tree) + i
     tree = np.vstack([tree, outlier_tree])
     return tree
 
@@ -847,6 +870,10 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
 
     Scikit-learn compatible estimator wrapping :func:`fast_hdbscan`.
 
+    Dense rows containing NaN or infinity are excluded from the fit. They
+    receive label -1 and zero probability. Supply constraints, labels and
+    weights in the original row order.
+
     Cannot-link constraints
     -----------------------
     Two mutually exclusive modes are supported (both require
@@ -1008,6 +1035,7 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
             raise ValueError(
                 f"algorithm={self.algorithm!r} requires dense Euclidean data."
             )
+        finite_index = None
         if self.metric == "precomputed":
             # Precomputed sparse graph path: skip dense feature-matrix validations.
             from .precomputed import validate_precomputed_sparse_graph
@@ -1052,59 +1080,38 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
                     )
             else:
                 clean_data_labels = None
-            self._all_finite = True  # no per-row finite filtering needed
-        elif self.semi_supervised:
-            X, y = check_X_y(X, y, accept_sparse="csr", ensure_all_finite=False)
-            self._raw_data = X
-            self._raw_labels = y
-            # Replace non-finite labels with -1 labels
-            y[~np.isfinite(y)] = -1
-
-            if ~np.any(y != -1):
-                raise ValueError(
-                    "y must contain at least one label > -1. Currently it only contains -1 and/or non-finite labels!"
-                )
-            if sample_weight is not None:
-                sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float32)
-
-            self._all_finite = np.all(np.isfinite(X))
-            if ~self._all_finite:
-                finite_index = np.where(np.isfinite(X).sum(axis=1) == X.shape[1])[0]
-                clean_data = X[finite_index]
-                clean_data_labels = y[finite_index]
-                sample_weight = (
-                    sample_weight[finite_index] if sample_weight is not None else None
-                )
-                internal_to_raw = {
-                    x: y for x, y in zip(range(len(finite_index)), finite_index)
-                }
-                outliers = list(set(range(X.shape[0])) - set(finite_index))
-            else:
-                clean_data = X
-                clean_data_labels = y
         else:
-            X = validate_data(self, X, accept_sparse="csr", ensure_all_finite=False)
-            self._raw_data = X
-            if sample_weight is not None:
-                sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float32)
-
-            self._all_finite = np.all(np.isfinite(X))
-            if ~self._all_finite:
-                # Pass only the purely finite indices into hdbscan
-                # We will later assign all non-finite points to the background -1 cluster
-                finite_index = np.where(np.isfinite(X).sum(axis=1) == X.shape[1])[0]
-                clean_data = X[finite_index]
-                clean_data_labels = None
-                sample_weight = (
-                    sample_weight[finite_index] if sample_weight is not None else None
+            if self.semi_supervised:
+                # Missing supervision means unlabelled. Leave caller arrays intact.
+                if y is not None and np.issubdtype(np.asarray(y).dtype, np.floating):
+                    y = np.where(np.isfinite(y), y, -1)
+                X, y = check_X_y(
+                    X, y, accept_sparse="csr", ensure_all_finite=False
                 )
-                internal_to_raw = {
-                    x: y for x, y in zip(range(len(finite_index)), finite_index)
-                }
-                outliers = list(set(range(X.shape[0])) - set(finite_index))
+                self._raw_labels = y
             else:
-                clean_data = X
-                clean_data_labels = y
+                X = validate_data(
+                    self, X, accept_sparse="csr", ensure_all_finite=False
+                )
+                y = None
+            self._raw_data = X
+            clean_data, clean_data_labels, sample_weight, finite_index, outliers = (
+                _finite_rows(X, sample_weight, y)
+            )
+            if self.semi_supervised:
+                labelled = clean_data_labels > -1
+                if not labelled.any():
+                    raise ValueError(
+                        "y must contain at least one label > -1 on a finite row."
+                    )
+                if np.issubdtype(clean_data_labels.dtype, np.floating):
+                    # NaN placeholders promote integer class ids to floats. B³
+                    # needs integer keys and only uses equality between classes.
+                    encoded = np.full(len(clean_data_labels), -1, dtype=np.intp)
+                    encoded[labelled] = np.unique(
+                        clean_data_labels[labelled], return_inverse=True
+                    )[1]
+                    clean_data_labels = encoded
 
         kwargs = self.get_params()
         kwargs.pop("prediction_data")
@@ -1130,8 +1137,9 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         self._condensed_tree = to_numpy_rec_array(self._condensed_tree)
         self._mst_labels = self.labels_
 
+        self._all_finite = finite_index is None
         if not self._all_finite:
-            # remap indices to align with original data in the case of non-finite entries.
+            internal_to_raw = dict(enumerate(finite_index))
             self._condensed_tree = remap_condensed_tree(
                 self._condensed_tree, internal_to_raw, outliers
             )
@@ -1139,15 +1147,12 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
                 self._single_linkage_tree, internal_to_raw, outliers
             )
             self._selected_clusters = self._selected_clusters + len(outliers)
-            new_labels = np.full(X.shape[0], -1)
-            new_labels[finite_index] = self.labels_
-            self.labels_ = new_labels
+            self.labels_ = _restore_rows(self.labels_, finite_index, len(X), -1)
+            self.probabilities_ = _restore_rows(
+                self.probabilities_, finite_index, len(X), 0
+            )
 
-            new_probabilities = np.zeros(X.shape[0])
-            new_probabilities[finite_index] = self.probabilities_
-            self.probabilities_ = new_probabilities
-
-        self._finite_index = None if self._all_finite else finite_index
+        self._finite_index = finite_index
         self._fit_with_sample_weight = sample_weight is not None
         self.prediction_data_ = None
         if self.prediction_data:
@@ -1181,7 +1186,8 @@ class HDBSCAN(ClusterMixin, BaseEstimator):
         self.prediction_data_ = PredictionData(
             data,
             raw_index,
-            self._condensed_tree,
+            # A singleton has no placement tree, even after restoring noise rows.
+            self._condensed_tree if len(data) > 1 else self._condensed_tree[:0],
             self._selected_clusters,
             self._core_distances,
             self.min_cluster_size if self.min_samples is None else self.min_samples,
@@ -1361,6 +1367,10 @@ class PLSCAN(ClusterMixin, BaseEstimator):
     It produces multiple *cluster layers*, each representing the data at a
     different resolution, and selects the most persistent layer as the primary
     labelling.
+
+    Dense rows containing NaN or infinity are excluded from clustering.
+    Every layer restores those rows with label -1 and zero strength. Supply
+    weights and constraints in the original row order.
 
     See `Persistent Multiscale Density-based Clustering <https://arxiv.org/abs/2512.16558>`_ for algorithmic details.
 
@@ -1584,11 +1594,9 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             Cluster labels for the layer with the highest persistence
             score.  Noisy samples are labelled -1.
         """
-        import scipy.sparse
-
         # Parameters may have been changed with set_params since __init__
         self._validate_params()
-
+        self._finite_index = None
         if self.metric == "precomputed":
             from .precomputed import validate_precomputed_sparse_graph
 
@@ -1598,11 +1606,13 @@ class PLSCAN(ClusterMixin, BaseEstimator):
                     "sample_weights is not supported with metric='precomputed'."
                 )
             self._raw_data = None
-        elif self.metric != "euclidean":
-            from .nndescent import _check_pynndescent_available
+            clean_data = X
+        else:
+            if self.metric != "euclidean":
+                from .nndescent import _check_pynndescent_available
 
-            _check_pynndescent_available()
-            if scipy.sparse.issparse(X):
+                _check_pynndescent_available()
+            if issparse(X):
                 raise ValueError(
                     "PLSCAN requires a dense feature matrix for metric=%r. "
                     "Sparse matrices are only supported with "
@@ -1610,19 +1620,9 @@ class PLSCAN(ClusterMixin, BaseEstimator):
                 )
             X = validate_data(self, X, accept_sparse=False, ensure_all_finite=False)
             self._raw_data = X
-            if sample_weight is not None:
-                sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float32)
-        else:
-            if scipy.sparse.issparse(X):
-                raise ValueError(
-                    "PLSCAN requires a dense feature matrix for metric='euclidean'. "
-                    "Sparse matrices are only supported with "
-                    "metric='precomputed'."
-                )
-            X = validate_data(self, X, accept_sparse=False, ensure_all_finite=False)
-            self._raw_data = X
-            if sample_weight is not None:
-                sample_weight = _check_sample_weight(sample_weight, X, dtype=np.float32)
+            clean_data, _, sample_weight, self._finite_index, _ = _finite_rows(
+                X, sample_weight
+            )
 
         kwargs = self.get_params()
 
@@ -1634,12 +1634,21 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             self.total_persistence_,
             self.best_layer_index_,
         ) = build_cluster_layers(
-            X,
+            clean_data,
             return_best_layer=True,
             sample_weights=sample_weight,
             **kwargs,
         )
         self.cluster_tree_ = build_layer_cluster_tree(self.cluster_layers_)
+        if self._finite_index is not None:
+            self.cluster_layers_ = [
+                _restore_rows(layer, self._finite_index, len(X), -1)
+                for layer in self.cluster_layers_
+            ]
+            self.membership_strength_layers_ = [
+                _restore_rows(layer, self._finite_index, len(X), 0)
+                for layer in self.membership_strength_layers_
+            ]
 
         self.labels_ = self.cluster_layers_[self.best_layer_index_]
         self.membership_strengths_ = self.membership_strength_layers_[
