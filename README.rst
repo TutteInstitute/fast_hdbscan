@@ -171,6 +171,13 @@ Use dense, unweighted Euclidean data, leave ``knn_k`` unset and choose
 ``1 <= min_samples < n_samples``. With ``min_samples=1`` the tree uses
 Euclidean distances directly.
 
+For dense Euclidean data with sample weights, ``algorithm="kruskal"``
+requires a positive integer ``knn_k``. Each point contributes up to
+``knn_k`` neighbors to the graph, excluding itself. The MST on this
+graph is approximate. Core distances are exact and use the same weight
+threshold and fallback as the KD-tree Borůvka backends. Looking farther
+for a core distance leaves the graph unchanged.
+
 For high-dimensional vectors and other distance metrics, use
 ``algorithm="boruvka_nndescent"`` with HDBSCAN or PLSCAN to select
 approximate Borůvka directly. This requires Python 3.11 or newer and
