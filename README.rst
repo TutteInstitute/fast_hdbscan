@@ -319,7 +319,12 @@ size where it is active (``birth <= size < death``). For density weighting,
 use ``PLSCAN(persistence_measure="weighted")``. This multiplies the entire
 lifetime by the split weight ``exp(-1 / lambda_val)``. Version 0.3.4 applied
 that weight only to the birth term, so results can change in either mode.
-Both measures are independent of the ``sample_weight`` argument to ``fit``.
+Both measures support ``sample_weight`` on weighted Euclidean backends.
+PLSCAN uses the weights for core distances and their normalization, and
+measures cluster sizes and lifetimes in units of total sample weight.
+The search for ``base_n_clusters`` considers fractional split masses.
+Integer weights act like multiplicities, though explicitly repeating
+observations can change the order of tied MST edges and the resulting layers.
 
 ``min_cluster_sizes_`` and ``total_persistence_`` give the score at each
 birth or death threshold. PLSCAN selects the global maximum before filtering

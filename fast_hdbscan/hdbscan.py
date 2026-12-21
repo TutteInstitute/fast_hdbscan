@@ -1407,11 +1407,11 @@ class PLSCAN(ClusterMixin, BaseEstimator):
 
     base_min_cluster_size : int, default=5
         The minimum cluster size used when constructing the initial condensed
-        tree.  Clusters smaller than this are treated as noise.
+        tree. With sample weights, size is the sum of weights in a cluster.
 
     base_n_clusters : int or None, default=None
-        If set, the base layer is constructed by binary-searching for a
-        ``min_cluster_size`` that yields approximately this many clusters.
+        If set, PLSCAN searches for a minimum size that yields approximately
+        this many clusters. Weighted searches consider fractional split masses.
         When ``None``, ``base_min_cluster_size`` is used directly.
 
     layer_similarity_threshold : float, default=0.2
@@ -1493,7 +1493,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         persistence trace favor the smallest threshold.
 
     min_cluster_sizes_ : ndarray
-        Sorted birth and death thresholds of the non-root clusters.
+        Sorted birth and death thresholds of the non-root clusters, in
+        units of sample weight when weights are provided.
 
     total_persistence_ : ndarray
         Total persistence values across the ``min_cluster_size`` range.
@@ -1600,8 +1601,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             Not used, present for API consistency.
 
         sample_weight : array-like of shape (n_samples,) or None, default=None
-            Weights for each sample.  Not supported with
-            ``metric='precomputed'``.
+            Each sample's contribution to core distances, cluster sizes and
+            the persistence curve. Available for weighted Euclidean backends.
 
         **fit_params : dict
             Additional fitting parameters (unused).
@@ -1688,8 +1689,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
             Not used, present for API consistency.
 
         sample_weight : array-like of shape (n_samples,) or None, default=None
-            Weights for each sample.  Not supported with
-            ``metric='precomputed'``.
+            Each sample's contribution to core distances, cluster sizes and
+            the persistence curve. Available for weighted Euclidean backends.
 
         **fit_params : dict
             Additional fitting parameters (unused).
