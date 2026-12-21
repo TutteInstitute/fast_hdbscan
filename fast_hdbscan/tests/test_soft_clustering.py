@@ -5,6 +5,7 @@ import pytest
 from sklearn.datasets import make_blobs
 
 from fast_hdbscan import HDBSCAN, all_points_membership_vectors
+from fast_hdbscan.prediction import _lambda_ratio
 
 blobs, _ = make_blobs(n_samples=300, centers=4, cluster_std=1.2, random_state=3)
 
@@ -46,6 +47,83 @@ def test_core_points_belong_to_their_cluster():
     np.testing.assert_array_equal(
         vectors[core_points].argmax(axis=1), model.labels_[core_points]
     )
+
+
+def test_lambda_ratio_at_zero_and_infinite_density():
+    numerator = np.array([[np.inf], [2.0], [0.0]])
+    denominator = np.tile([np.inf, 4.0, 0.0], (3, 1))
+    with np.errstate(invalid="raise", divide="raise"):
+        ratios = _lambda_ratio(numerator, denominator)
+    np.testing.assert_array_equal(
+        ratios, [[1, np.inf, np.inf], [0, 0.5, np.inf], [0, 0, 0]]
+    )
+
+
+def _checked_memberships(model):
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        vectors = all_points_membership_vectors(model)
+    assert np.isfinite(vectors).all()
+    assert (vectors >= 0).all()
+    assert (vectors.sum(axis=1) <= 1 + 1e-12).all()
+    return vectors
+
+
+@pytest.mark.parametrize("method", ["eom", "leaf"])
+def test_duplicate_groups_have_full_membership(method):
+    data = np.repeat([[0.0], [10.0], [25.0]], 10, axis=0)
+    model = HDBSCAN(cluster_selection_method=method, prediction_data=True).fit(data)
+    vectors = _checked_memberships(model)
+
+    assert vectors.shape == (30, 3)
+    assert (model.labels_ >= 0).all()
+    np.testing.assert_allclose(vectors, np.eye(3)[model.labels_], atol=1e-15)
+
+
+def test_identical_points_without_selected_clusters():
+    model = HDBSCAN(prediction_data=True).fit(np.zeros((20, 1)))
+    assert _checked_memberships(model).shape == (20, 0)
+
+
+@pytest.mark.parametrize("method", ["eom", "leaf"])
+def test_duplicate_core_with_finite_neighbors_and_ordinary_cluster(method):
+    # Ten duplicates form an infinite-density core. The three points next
+    # to it leave at finite lambda. The other cluster has finite density.
+    ordinary = np.random.default_rng(8).normal(10.0, 0.2, size=(30, 1))
+    data = np.vstack((np.zeros((10, 1)), [[0.1], [0.2], [0.25]], ordinary))
+    model = HDBSCAN(cluster_selection_method=method, prediction_data=True).fit(data)
+    vectors = _checked_memberships(model)
+
+    assert vectors.shape == (43, 2)
+    assert model.labels_[0] >= 0
+    assert (model.labels_[:13] == model.labels_[0]).all()
+    np.testing.assert_allclose(vectors[:10, model.labels_[0]], 1.0)
+    np.testing.assert_array_equal(vectors[10:13], 0)
+    mass = vectors[13:].sum(axis=1)
+    np.testing.assert_allclose(mass, model.probabilities_[13:])
+    assert ((mass > 0) & (mass < 1)).any()
+
+    with_nan = np.insert(data, 5, np.nan, axis=0)
+    remapped = _checked_memberships(
+        HDBSCAN(cluster_selection_method=method, prediction_data=True).fit(with_nan)
+    )
+    np.testing.assert_array_equal(remapped[5], 0)
+    np.testing.assert_allclose(np.delete(remapped, 5, axis=0), vectors)
+
+
+@pytest.mark.parametrize("method", ["eom", "leaf"])
+def test_duplicates_below_min_samples_keep_finite_density(method):
+    # Repeating a point once need not make it a full-strength member.
+    data = np.vstack((blobs, blobs[:2]))
+    model = HDBSCAN(
+        min_samples=15,
+        min_cluster_size=15,
+        cluster_selection_method=method,
+        prediction_data=True,
+    ).fit(data)
+    assert np.isfinite(model.prediction_data_.placement.node_lambda).all()
+    vectors = _checked_memberships(model)
+    np.testing.assert_allclose(vectors[-2:], vectors[:2])
+    assert (vectors[-2:].sum(axis=1) < 1 - 1e-12).any()
 
 
 def test_non_finite_rows_get_zero_membership():
