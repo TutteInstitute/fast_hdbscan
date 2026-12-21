@@ -7,7 +7,6 @@ from sklearn.base import BaseEstimator, ClusterMixin
 from sklearn.utils import check_array, check_X_y
 from sklearn.utils.validation import (
     check_is_fitted,
-    check_non_negative,
     validate_data,
 )
 from sklearn.metrics import pairwise_distances
@@ -111,24 +110,29 @@ def _check_sample_weight(
     X,
     dtype,
     *,
-    ensure_non_negative=False,
     copy=False,
     allow_all_zero_weights=False,
 ):
     n_samples = X.shape[0]
 
     if isinstance(sample_weight, numbers.Number):
-        sample_weight = np.full(n_samples, sample_weight, dtype=dtype)
+        if not isinstance(sample_weight, numbers.Real) or sample_weight < 0:
+            raise ValueError("Sample weights must be finite and non-negative.")
+        with np.errstate(over="ignore"):
+            sample_weight = np.full(n_samples, sample_weight, dtype=dtype)
     else:
-        sample_weight = check_array(
-            sample_weight,
-            accept_sparse=False,
-            ensure_2d=False,
-            dtype=dtype,
-            order="C",
-            copy=copy,
-            input_name="sample_weight",
-        )
+        # Check the converted values below, including overflow to infinity.
+        with np.errstate(over="ignore"):
+            sample_weight = check_array(
+                sample_weight,
+                accept_sparse=False,
+                ensure_2d=False,
+                ensure_all_finite=False,
+                dtype=dtype,
+                order="C",
+                copy=copy,
+                input_name="sample_weight",
+            )
         if sample_weight.ndim != 1:
             raise ValueError(
                 f"Sample weights must be 1D array or scalar, got "
@@ -143,15 +147,16 @@ def _check_sample_weight(
                 )
             )
 
-    if not allow_all_zero_weights:
-        if np.all(sample_weight == 0):
-            raise ValueError(
-                "Sample weights must contain at least one non-zero number."
-            )
+    maximum = sample_weight.max(initial=0)
+    if not np.isfinite(maximum) or sample_weight.min(initial=0) < 0:
+        raise ValueError("Sample weights must be finite and non-negative.")
+    if not allow_all_zero_weights and maximum == 0:
+        raise ValueError("Sample weights must contain at least one non-zero number.")
 
-    if ensure_non_negative:
-        check_non_negative(sample_weight, "`sample_weight`")
-
+    # The compiled Boruvka entry point requires a writable float32 buffer.
+    # Never change the flags of caller-owned arrays or read-only memory maps.
+    if not sample_weight.flags.writeable:
+        return sample_weight.copy()
     return sample_weight
 
 
@@ -544,7 +549,8 @@ def compute_minimum_spanning_tree(
         Feature matrix (metric='euclidean') or pairwise weight graph
         (metric='precomputed'). For arbitrary metrics, a dense feature matrix.
     min_samples : int
-    sample_weights : array-like or None
+    sample_weights : scalar, array-like or None
+        Finite, non-negative weights with at least one positive value.
         Not supported when metric='precomputed'.
     reproducible : bool
     metric : str
@@ -669,10 +675,6 @@ def compute_minimum_spanning_tree(
             from .wspd import wspd_mst
 
             return wspd_mst(data, int(min_samples))
-        if sample_weights is not None:
-            sample_weights = _check_sample_weight(
-                sample_weights, data, dtype=np.float32
-            )
         if algorithm == "auto":
             algorithm = _auto_euclidean_algorithm(
                 data, min_samples, knn_k, sample_weights, metric_kwds
@@ -716,6 +718,9 @@ def compute_minimum_spanning_tree(
             cannot_link_groups=cannot_link_groups,
             random_state=_REPRODUCIBLE_KNN_SEED if reproducible else None,
         )
+
+    if sample_weights is not None:
+        sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
 
     if algorithm == "boruvka_sesqui":
         numba_tree = _build_sesqui_tree(data, min_samples, sample_weights)
