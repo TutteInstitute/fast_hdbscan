@@ -1387,8 +1387,8 @@ class PLSCAN(ClusterMixin, BaseEstimator):
         tree. With sample weights, size is the sum of weights in a cluster.
 
     base_n_clusters : int or None, default=None
-        If set, the base layer is constructed by binary-searching for a
-        ``min_cluster_size`` that yields approximately this many clusters.
+        If set, PLSCAN searches for a minimum size that yields approximately
+        this many clusters. Weighted searches consider fractional split masses.
         When ``None``, ``base_min_cluster_size`` is used directly.
 
     layer_similarity_threshold : float, default=0.2
