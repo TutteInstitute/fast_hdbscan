@@ -7,7 +7,6 @@ from sklearn.base import BaseEstimator, ClusterMixin
 from sklearn.utils import check_array, check_X_y
 from sklearn.utils.validation import (
     check_is_fitted,
-    check_non_negative,
     validate_data,
 )
 from sklearn.metrics import pairwise_distances
@@ -106,24 +105,29 @@ def _auto_euclidean_algorithm(data, min_samples, knn_k, sample_weights, metric_k
 
 
 # Simplified version of sklearn's check_sample_weight
+@np.errstate(over="ignore")  # Validate finiteness after conversion to float32.
 def _check_sample_weight(
     sample_weight,
     X,
     dtype,
     *,
-    ensure_non_negative=False,
+    ensure_non_negative=True,
     copy=False,
     allow_all_zero_weights=False,
 ):
     n_samples = X.shape[0]
 
     if isinstance(sample_weight, numbers.Number):
+        if not isinstance(sample_weight, numbers.Real):
+            raise ValueError("Sample weights must be finite and non-negative.")
         sample_weight = np.full(n_samples, sample_weight, dtype=dtype)
     else:
         sample_weight = check_array(
             sample_weight,
             accept_sparse=False,
             ensure_2d=False,
+            ensure_all_finite=False,
+            force_writeable=True,
             dtype=dtype,
             order="C",
             copy=copy,
@@ -143,14 +147,16 @@ def _check_sample_weight(
                 )
             )
 
+    if not np.isfinite(sample_weight).all() or (
+        ensure_non_negative and sample_weight.min(initial=0) < 0
+    ):
+        raise ValueError("Sample weights must be finite and non-negative.")
+
     if not allow_all_zero_weights:
         if np.all(sample_weight == 0):
             raise ValueError(
                 "Sample weights must contain at least one non-zero number."
             )
-
-    if ensure_non_negative:
-        check_non_negative(sample_weight, "`sample_weight`")
 
     return sample_weight
 
@@ -544,7 +550,8 @@ def compute_minimum_spanning_tree(
         Feature matrix (metric='euclidean') or pairwise weight graph
         (metric='precomputed'). For arbitrary metrics, a dense feature matrix.
     min_samples : int
-    sample_weights : array-like or None
+    sample_weights : scalar, array-like or None
+        Finite, non-negative weights with at least one positive value.
         Not supported when metric='precomputed'.
     reproducible : bool
     metric : str
@@ -671,10 +678,6 @@ def compute_minimum_spanning_tree(
             from .wspd import wspd_mst
 
             return wspd_mst(data, int(min_samples))
-        if sample_weights is not None:
-            sample_weights = _check_sample_weight(
-                sample_weights, data, dtype=np.float32
-            )
         if algorithm == "auto":
             algorithm = _auto_euclidean_algorithm(
                 data, min_samples, knn_k, sample_weights, metric_kwds
@@ -718,6 +721,9 @@ def compute_minimum_spanning_tree(
             cannot_link_groups=cannot_link_groups,
             random_state=_REPRODUCIBLE_KNN_SEED if reproducible else None,
         )
+
+    if sample_weights is not None:
+        sample_weights = _check_sample_weight(sample_weights, data, dtype=np.float32)
 
     if algorithm == "boruvka_sesqui":
         numba_tree = _build_sesqui_tree(data, min_samples, sample_weights)
