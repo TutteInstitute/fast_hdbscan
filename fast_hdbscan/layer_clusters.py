@@ -222,26 +222,62 @@ def compute_total_persistence(births, deaths, lambda_deaths=None):
 
 @numba.njit(cache=NUMBA_CACHE)
 def _sum_persistence(births, deaths, weights, sizes):
+    n = len(sizes)
+    if not n:
+        return np.empty(0, dtype=np.float32)
+    # Keep the fast difference sweep for ordinary size persistence.
+    if not np.all(weights[1:] == 1):
+        return _sum_weighted_persistence(births, deaths, weights, sizes)
+
     # Record both ends of [birth, death) instead of visiting every cut
     # spanned by a long-lived cluster. Accumulate differences in float64.
-    scores = np.zeros(len(sizes), dtype=np.float64)
+    scores = np.zeros(n + 1, dtype=np.float64)  # Last slot is beyond the grid.
     for i in range(1, len(births)):
         birth, death = births[i], deaths[i]
         if death <= birth:
             continue
-        value = (np.float64(death) - birth) * weights[i]
+        value = np.float64(death) - birth
         start = 0 if birth == sizes[0] else np.searchsorted(sizes, birth)
         stop = np.searchsorted(sizes, death)
         scores[start] += value
         scores[stop] -= value
 
     total = 0.0
-    for i in range(len(scores)):
+    for i in range(n):
         total += scores[i]
         scores[i] = max(0.0, total)
-    if len(scores):
-        scores[-1] = 0.0  # No interval survives the final death.
-    return scores.astype(np.float32)
+    return scores[:n].astype(np.float32)
+
+
+@numba.njit(cache=NUMBA_CACHE)
+def _sum_weighted_persistence(births, deaths, weights, sizes):
+    # Subtracting expired lifetimes can erase a much smaller active weight.
+    # Use a segment tree to add each lifetime to [birth, death) in O(log n).
+    # Leaves n..2*n-1 correspond to the sorted cuts, with parent i // 2.
+    n = len(sizes)
+    scores = np.zeros(2 * n, dtype=np.float64)
+    for i in range(1, len(births)):
+        birth, death = births[i], deaths[i]
+        if death <= birth:
+            continue
+        value = (np.float64(death) - birth) * weights[i]
+        left = n if birth == sizes[0] else n + np.searchsorted(sizes, birth)
+        right = n + np.searchsorted(sizes, death)
+        while left < right:
+            # Cover unpaired ends, then move complete pairs up one level.
+            if left % 2:
+                scores[left] += value
+                left += 1
+            if right % 2:
+                right -= 1
+                scores[right] += value
+            left //= 2
+            right //= 2
+
+    # Pass each subtotal down to the cuts it covers.
+    for i in range(2, 2 * n):
+        scores[i] += scores[i // 2]
+    return scores[n:].astype(np.float32)
 
 
 def extract_clusters_by_id(condensed_tree, selected_ids, deaths=None):
