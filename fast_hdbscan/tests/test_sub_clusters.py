@@ -4,7 +4,12 @@ from sklearn.exceptions import NotFittedError
 
 from fast_hdbscan import HDBSCAN
 from fast_hdbscan.branches import compute_centrality
-from fast_hdbscan.sub_clusters import SubClusterDetector, find_sub_clusters
+from fast_hdbscan.core_graph import CoreGraph
+from fast_hdbscan.sub_clusters import (
+    SubClusterDetector,
+    find_sub_clusters,
+    propagate_labels_per_cluster,
+)
 
 from fast_hdbscan.plots import ApproximationGraph, CondensedTree, SingleLinkageTree
 
@@ -97,6 +102,43 @@ def test_label_propagation():
     b = SubClusterDetector(lens_values=centrality, propagate_labels=True).fit(c)
     assert np.all(b.sub_cluster_labels_ >= 0)
     check_detected_groups(b, n_clusters=2, n_subs=5)
+
+
+@pytest.mark.parametrize("flat_label", [0, 1])
+def test_label_propagation_without_sub_clusters(flat_label):
+    # With a constant lens the smaller cluster is one block of sub-noise.
+    lens_values = np.where(c.labels_ == 1, 1.0, centrality)
+    cluster_labels = c.labels_ if flat_label == 1 else np.array([1, 0, -1])[c.labels_]
+    b = SubClusterDetector(lens_values=lens_values).fit(c, labels=cluster_labels)
+    flat_points = b.cluster_points_[flat_label]
+    other_points = b.cluster_points_[1 - flat_label]
+    assert (b.sub_cluster_labels_[flat_points] == -1).all()
+
+    labels, sub_labels = b.propagated_labels()
+    assert (sub_labels[flat_points] == -1).all()
+    assert len(np.unique(labels[flat_points])) == 1
+    assert labels[flat_points[0]] not in labels[other_points]
+    clustered = labels[np.concatenate(b.cluster_points_)]
+    np.testing.assert_array_equal(np.unique(clustered), np.arange(clustered.max() + 1))
+
+
+def test_label_propagation_with_zero_lens_values():
+    b = SubClusterDetector(lens_values=(X[:, 1] > 0).astype(np.float64)).fit(c)
+    labels, _ = b.propagated_labels()
+    assert (labels[c.labels_ >= 0] >= 0).all()
+
+
+def test_label_propagation_counts_zero_weight_votes():
+    # The last point has one zero-weight edge to sub-cluster 0, two to
+    # sub-cluster 1, and an edge of weight one to sub-cluster 2.
+    graph = CoreGraph(
+        weights=np.array([0, 0, 0, 1], dtype=np.float32),
+        distances=np.ones(4, dtype=np.float32),
+        indices=np.array([0, 1, 2, 3], dtype=np.int32),
+        indptr=np.array([0, 0, 0, 0, 0, 4], dtype=np.int32),
+    )
+    sub_labels = propagate_labels_per_cluster(graph, np.array([0, 1, 1, 2, -1]))
+    np.testing.assert_array_equal(sub_labels, [0, 1, 1, 2, 1])
 
 
 def test_sample_weight():
