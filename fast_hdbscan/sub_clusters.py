@@ -12,6 +12,9 @@ from .hdbscan import to_numpy_rec_array
 from .core_graph import core_graph_clusters, core_graph_to_edge_list
 from .variables import NUMBA_CACHE
 
+# More than 1 / weight for any positive float32, and finite so votes add up.
+ZERO_WEIGHT_VOTE = 1e46
+
 
 def compute_sub_clusters_in_cluster(
     cluster,
@@ -137,10 +140,11 @@ def propagate_labels_per_cluster(graph, sub_labels):
     for idx, (start, end) in enumerate(zip(graph.indptr, graph.indptr[1:])):
         for i in range(start, end):
             neighbor = graph.indices[i]
+            vote = 1 / graph.weights[i] if graph.weights[i] != 0 else ZERO_WEIGHT_VOTE
             if sub_labels[neighbor] == -1:
-                undirected[neighbor][idx] = 1 / graph.weights[i]
+                undirected[neighbor][idx] = vote
             if sub_labels[idx] == -1:
-                undirected[idx][neighbor] = 1 / graph.weights[i]
+                undirected[idx][neighbor] = vote
 
     # repeat density-weighted majority votes on noise points until all are assigned
     while True:
@@ -174,12 +178,14 @@ def propagate_sub_cluster_labels(labels, sub_labels, graph_list, points_list):
         graph_list,
     ):
         unique_sub_labels = np.unique(sub_labels[points])
-        has_noise = unique_sub_labels[0] == -1 and len(unique_sub_labels) > 1
+        only_noise = unique_sub_labels[-1] == -1
+        has_noise = unique_sub_labels[0] == -1 and not only_noise
         if has_noise:
             sub_labels[points] = propagate_labels_per_cluster(
                 core_graph, sub_labels[points]
             )
-        labels[points] = sub_labels[points] + running_id
+        # without sub-clusters, all -1, the whole cluster gets one label
+        labels[points] = sub_labels[points] + int(only_noise) + running_id
         running_id += len(unique_sub_labels) - int(has_noise)
 
     return labels, sub_labels
